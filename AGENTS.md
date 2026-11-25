@@ -18,7 +18,7 @@ These instructions contain the principles with which you should write code; plea
 
 **7. Strongly prefer AAA-style (arrange-act-assert) tests, possibly with fixtures; mocks, fakes or stubs are absolute last resorts, and with strong caveats.** AAA-style tests - with fixtures when needed - are very readable and understandable in terms of what behaviour they are testing without the reader having to know about internals (as per principle 2): given some arrangement on which I perform some action, I assert some expected result. Conversely, mocks, fakes or stubs force us to reason about internals which is a gross violation of principle 2, and therefore should be avoided as much as possible. If you are struggling to test a behaviour via an AAA-style test, it means you have failed to follow principle 3; refactor if so.
 
-*Caveat:* mocks, fakes or stubs are nonetheless often the best way to test functionality containing heavy or hard-to-access boundaries (e.g. databases, dev kits, networks, artefacts, etc) - in this case it is fine to use them with the following caveat: in the test docstring, include the function call order so that we know exactly what is being mocked out where and why; follow this template:
+*Caveat:* mocks, fakes or stubs are nonetheless often the best way to test functionality containing heavy or hard-to-access boundaries (e.g. databases, dev kits, networks, artefacts, etc) - in this case it is fine to use them with the following caveat: in the test docstring, include the function call order (**one item per line**) so that we know exactly what is being mocked out where and why; follow this template:
 
 ```python
 def test_deploy_migrates_pre_regime_saved_config_before_loading_wrapper(
