@@ -8,6 +8,7 @@ notion_tasks_graph.json
 notion_tasks_graph_before_*.json
 .handovers/
 .pain-points/
+.subagents/
 
 # Local auth and secrets.
 .credentials.json
