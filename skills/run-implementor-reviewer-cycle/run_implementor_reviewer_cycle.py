@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
-from typing import Any, BinaryIO, Literal, get_args
+from typing import Any, BinaryIO, Literal, cast, get_args
 
 CliName = Literal["agent", "pi", "codex", "claude"]
 RoleName = Literal["reviewer", "implementor"]
@@ -396,13 +396,19 @@ class Cancellation:
     def raise_if_requested(self) -> None:
         if self._recorded_signal is None:
             return
-        raise Cancelled(f"{self._recorded_signal} received; stopped at a safe point.")
+        raise Cancelled(f"cancelled by {self._recorded_signal}")
 
 
 @dataclass(frozen=True)
 class Invocation:
     live_output: LiveOutput
     cancellation: Cancellation
+
+
+@dataclass(frozen=True)
+class Permissions:
+    reviewer: bool = False
+    implementor: bool = False
 
 
 @contextmanager
@@ -937,7 +943,7 @@ def run_session(
     bypass_permissions: bool,
     invocation: Invocation,
 ) -> None:
-    role = topic.reviewer if role_name == "reviewer" else topic.implementor
+    role = select_role(topic, role_name)
     check_bypass_supported(role_name, role, bypass_permissions)
     working_dir = topic.working_dir
     stream = NativeStream()
@@ -987,6 +993,11 @@ TURN_ROLES: dict[TurnName, RoleName] = {
     "implement": "implementor",
     "review": "reviewer",
 }
+
+
+def select_role(topic: Topic, role_name: RoleName) -> Role:
+    return topic.reviewer if role_name == "reviewer" else topic.implementor
+
 
 SHARED_PROMPT_RULES = (
     "In the topic directory that holds the handoff, write only the paths listed in "
@@ -1195,9 +1206,7 @@ def write_handoff(attempt: Attempt, handoff: dict[str, object]) -> None:
 
 
 def report_turn_header(topic: Topic, attempt: Attempt, invocation: Invocation) -> None:
-    role = (
-        topic.reviewer if TURN_ROLES[attempt.turn] == "reviewer" else topic.implementor
-    )
+    role = select_role(topic, TURN_ROLES[attempt.turn])
     invocation.live_output.report(
         f"{topic.topic} cycle {topic.current_cycle}: "
         f"{attempt.turn} attempt {attempt.number:02d} via {role.cli}"
@@ -1252,6 +1261,207 @@ def execute_turn(
     return TurnResult(attempt, validate_turn_outputs(turn, paths, attempt))
 
 
+CONFIGURATION_OPTION_NAMES = (
+    "working_dir",
+    "reviewer_cli",
+    "reviewer_model",
+    "implementor_cli",
+    "implementor_model",
+)
+
+
+def resolve_working_dir(argument: str | None) -> Path:
+    if argument is None:
+        raise RunnerError("--working-dir is required")
+    working_dir = Path(argument).resolve()
+    if not working_dir.is_dir():
+        raise RunnerError(
+            f"Working directory {working_dir} does not exist or is not a directory"
+        )
+    return working_dir
+
+
+def parse_cli_name(argument: str | None, option_name: str) -> CliName:
+    if argument is None:
+        raise RunnerError(f"{option_name} is required")
+    cli_names = get_args(CliName)
+    if argument not in cli_names:
+        raise RunnerError(
+            f"{option_name} must be one of {', '.join(cli_names)}, not {argument!r}"
+        )
+    return cast(CliName, argument)
+
+
+def parse_model(argument: str | None, option_name: str) -> str:
+    if argument is None or not argument.strip():
+        raise RunnerError(f"{option_name} must name a non-blank model")
+    return argument
+
+
+def read_permissions(arguments: argparse.Namespace) -> Permissions:
+    return Permissions(
+        reviewer=arguments.reviewer_bypass_permissions,
+        implementor=arguments.implementor_bypass_permissions,
+    )
+
+
+def check_permission_bypasses(topic: Topic, permissions: Permissions) -> None:
+    for role_name in get_args(RoleName):
+        check_bypass_supported(
+            role_name, select_role(topic, role_name), getattr(permissions, role_name)
+        )
+
+
+def pin_configuration(
+    topic_dir: Path, topic: Topic, arguments: argparse.Namespace
+) -> None:
+    """Validate every first-use input and pin the whole configuration in one save."""
+    try:
+        working_dir = resolve_working_dir(arguments.working_dir)
+        reviewer = Role(
+            cli=parse_cli_name(arguments.reviewer_cli, "--reviewer-cli"),
+            model=parse_model(arguments.reviewer_model, "--reviewer-model"),
+        )
+        implementor = Role(
+            cli=parse_cli_name(arguments.implementor_cli, "--implementor-cli"),
+            model=parse_model(arguments.implementor_model, "--implementor-model"),
+        )
+        pinned_topic = replace(
+            topic,
+            working_dir=working_dir,
+            reviewer=reviewer,
+            implementor=implementor,
+        )
+        check_permission_bypasses(pinned_topic, read_permissions(arguments))
+        check_turn_inputs(topic_dir, pinned_topic)
+    except RunnerError as error:
+        raise RunnerError(f"{error}; configuration not pinned") from error
+    topic.working_dir = working_dir
+    topic.reviewer = reviewer
+    topic.implementor = implementor
+    save_topic(topic_dir, topic)
+
+
+def has_configuration_options(arguments: argparse.Namespace) -> bool:
+    return any(
+        getattr(arguments, option_name) is not None
+        for option_name in CONFIGURATION_OPTION_NAMES
+    )
+
+
+def refuse_configuration_change(topic: Topic, arguments: argparse.Namespace) -> None:
+    if not has_configuration_options(arguments):
+        return
+    raise RunnerError(
+        f"Topic {topic.topic!r} already pinned working dir {topic.working_dir}, "
+        f"reviewer {topic.reviewer.cli} model {topic.reviewer.model}, "
+        f"implementor {topic.implementor.cli} model {topic.implementor.model}; "
+        "rerun without configuration options."
+    )
+
+
+def derive_feedback_path(topic_dir: Path, topic: Topic) -> Path:
+    return derive_cycle_dir(topic_dir, topic.current_cycle) / FEEDBACK_FILENAME
+
+
+def build_terminal_diagnostic(
+    progress: Literal["accepted", "rejected"], topic: Topic, feedback_path: Path
+) -> str:
+    return (
+        f"{progress}: topic {topic.topic} cycle {topic.current_cycle:02d} "
+        f"feedback {feedback_path}"
+    )
+
+
+def refuse_terminal_topic(topic_dir: Path, topic: Topic) -> None:
+    feedback_path = derive_feedback_path(topic_dir, topic)
+    if topic.next_turn == "accepted":
+        raise RunnerError(
+            f"{build_terminal_diagnostic('accepted', topic, feedback_path)}; "
+            f"run prepare --topic {topic.topic!r} to prepare a new brief"
+        )
+    raise RunnerError(build_terminal_diagnostic("rejected", topic, feedback_path))
+
+
+def select_turn_bypass_permissions(turn: TurnName, permissions: Permissions) -> bool:
+    return getattr(permissions, TURN_ROLES[turn])
+
+
+def advance_topic(topic_dir: Path, topic: Topic, turn_result: TurnResult) -> None:
+    """Record exactly one confirmed progress change and save it once."""
+    match turn_result.attempt.turn:
+        case "plan":
+            topic.next_turn = "implement"
+        case "implement":
+            topic.implementation_attempt = turn_result.attempt.number
+            topic.next_turn = "review"
+        case "review":
+            topic.next_turn = (
+                "accepted" if turn_result.verdict == "accept" else "rejected"
+            )
+    save_topic(topic_dir, topic)
+
+
+def run_cycle(
+    topic_dir: Path,
+    topic: Topic,
+    permissions: Permissions,
+    invocation: Invocation,
+) -> Literal["accept", "reject"]:
+    """Run every unconfirmed turn of the current cycle, saving after each one."""
+    while topic.next_turn in ("plan", "implement", "review"):
+        turn_result = execute_turn(
+            topic_dir,
+            topic,
+            select_turn_bypass_permissions(topic.next_turn, permissions),
+            invocation,
+        )
+        advance_topic(topic_dir, topic, turn_result)
+        invocation.cancellation.raise_if_requested()
+    return "accept" if topic.next_turn == "accepted" else "reject"
+
+
+def report_cycle_verdict(
+    topic_dir: Path,
+    topic: Topic,
+    verdict: Literal["accept", "reject"],
+    invocation: Invocation,
+) -> None:
+    progress = "accepted" if verdict == "accept" else "rejected"
+    invocation.live_output.report(
+        build_terminal_diagnostic(
+            progress, topic, derive_feedback_path(topic_dir, topic)
+        )
+    )
+
+
+def build_missing_manifest_error(topic_dir: Path, topic_name: str) -> RunnerError:
+    return RunnerError(
+        f"No topic manifest at {derive_manifest_path(topic_dir)}; "
+        f"run prepare --topic {topic_name!r} first."
+    )
+
+
+def run_locked_topic(
+    topic_dir: Path, arguments: argparse.Namespace, invocation: Invocation
+) -> int:
+    topic = load_topic(topic_dir)
+    if topic is None:
+        raise build_missing_manifest_error(topic_dir, arguments.topic)
+    if is_current_cycle_terminal(topic):
+        refuse_terminal_topic(topic_dir, topic)
+    permissions = read_permissions(arguments)
+    if topic.working_dir is None:
+        pin_configuration(topic_dir, topic, arguments)
+        invocation.cancellation.raise_if_requested()
+    else:
+        refuse_configuration_change(topic, arguments)
+        check_permission_bypasses(topic, permissions)
+    verdict = run_cycle(topic_dir, topic, permissions, invocation)
+    report_cycle_verdict(topic_dir, topic, verdict, invocation)
+    return 0 if verdict == "accept" else 1
+
+
 def validate_topic_slug(topic: str) -> None:
     if TOPIC_SLUG_PATTERN.fullmatch(topic) is None:
         raise RunnerError(
@@ -1264,6 +1474,22 @@ def resolve_agents_repo_root_dir() -> Path:
     if not agents_repo_root_value.strip():
         raise RunnerError("AGENTS_REPO_ROOT must be set to a non-empty path.")
     return Path(agents_repo_root_value).resolve()
+
+
+def run_run_command(arguments: argparse.Namespace, live_output: LiveOutput) -> int:
+    """Run or resume the recorded cycle; never create a topic or its cycles root."""
+    validate_topic_slug(arguments.topic)
+    agents_repo_root_dir = resolve_agents_repo_root_dir()
+    topic_dir = derive_topic_dir(agents_repo_root_dir, arguments.topic)
+    if not os.path.lexists(derive_manifest_path(topic_dir)):
+        raise build_missing_manifest_error(topic_dir, arguments.topic)
+    try:
+        with lock_topic(topic_dir):
+            with defer_cancellation() as cancellation:
+                invocation = Invocation(live_output, cancellation)
+                return run_locked_topic(topic_dir, arguments, invocation)
+    except OSError as error:
+        raise RunnerError(f"Cannot run topic {arguments.topic!r}: {error}") from error
 
 
 def run_prepare_command(topic: str, abandon_incomplete_cycle: bool) -> Path:
@@ -1279,7 +1505,9 @@ def run_prepare_command(topic: str, abandon_incomplete_cycle: bool) -> Path:
 
 
 def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Prepare implementor/reviewer cycles.")
+    parser = argparse.ArgumentParser(
+        description="Prepare and run implementor/reviewer cycles."
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     prepare_parser = commands.add_parser(
         "prepare",
@@ -1287,6 +1515,18 @@ def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
     )
     prepare_parser.add_argument("--topic", required=True)
     prepare_parser.add_argument("--abandon-incomplete-cycle", action="store_true")
+    run_parser = commands.add_parser(
+        "run",
+        help="Run or resume the current cycle of a topic.",
+    )
+    run_parser.add_argument("--topic", required=True)
+    run_parser.add_argument("--working-dir")
+    run_parser.add_argument("--reviewer-cli")
+    run_parser.add_argument("--reviewer-model")
+    run_parser.add_argument("--implementor-cli")
+    run_parser.add_argument("--implementor-model")
+    run_parser.add_argument("--reviewer-bypass-permissions", action="store_true")
+    run_parser.add_argument("--implementor-bypass-permissions", action="store_true")
     return parser.parse_args(arguments)
 
 
@@ -1300,7 +1540,8 @@ def main(arguments: list[str] | None = None) -> int:
                 parsed_arguments.abandon_incomplete_cycle,
             )
             live_output.write_stdout(f"{cycle_dir}\n".encode())
-        return 0
+            return 0
+        return run_run_command(parsed_arguments, live_output)
     except RunnerError as error:
         live_output.report(str(error))
         return 1
