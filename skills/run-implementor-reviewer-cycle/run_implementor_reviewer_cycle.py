@@ -34,6 +34,7 @@ IMPLEMENTOR_PROMPT_FILENAME = "IMPLEMENTOR_PROMPT.md"
 FEEDBACK_FILENAME = "FEEDBACK.md"
 VERDICT_FILENAME = "verdict.json"
 PI_SESSIONS_DIRECTORY_NAME = "pi-sessions"
+DEFAULT_MAX_CYCLES = 5
 STREAM_READ_SIZE = 65536
 ABORT_GRACE_SECONDS = 3.0
 PROCESS_GROUP_EMPTY_TIMEOUT_SECONDS = 5.0
@@ -1373,14 +1374,13 @@ def build_terminal_diagnostic(
     )
 
 
-def refuse_terminal_topic(topic_dir: Path, topic: Topic) -> None:
-    feedback_path = derive_feedback_path(topic_dir, topic)
-    if topic.next_turn == "accepted":
-        raise RunnerError(
-            f"{build_terminal_diagnostic('accepted', topic, feedback_path)}; "
-            f"run prepare --topic {topic.topic!r} to prepare a new brief"
-        )
-    raise RunnerError(build_terminal_diagnostic("rejected", topic, feedback_path))
+def refuse_accepted_topic(topic_dir: Path, topic: Topic) -> None:
+    diagnostic = build_terminal_diagnostic(
+        "accepted", topic, derive_feedback_path(topic_dir, topic)
+    )
+    raise RunnerError(
+        f"{diagnostic}; run prepare --topic {topic.topic!r} to prepare a new brief"
+    )
 
 
 def select_turn_bypass_permissions(turn: TurnName, permissions: Permissions) -> bool:
@@ -1421,6 +1421,16 @@ def run_cycle(
     return "accept" if topic.next_turn == "accepted" else "reject"
 
 
+def continue_rejected_cycle(topic_dir: Path, topic: Topic) -> None:
+    """Record the continuation of a confirmed rejection before creating its directory."""
+    rejected_cycle = topic.current_cycle
+    topic.current_cycle = rejected_cycle + 1
+    topic.next_turn = "implement"
+    topic.feedback_cycle = rejected_cycle
+    topic.implementation_attempt = None
+    allocate_cycle(topic_dir, topic)
+
+
 def report_cycle_verdict(
     topic_dir: Path,
     topic: Topic,
@@ -1435,6 +1445,36 @@ def report_cycle_verdict(
     )
 
 
+def report_budget_exhausted(
+    topic_dir: Path, topic: Topic, max_cycles: int, invocation: Invocation
+) -> None:
+    invocation.live_output.report(
+        f"budget of {max_cycles} cycles exhausted: topic {topic.topic} "
+        f"last cycle {topic.current_cycle:02d} rejected, feedback "
+        f"{derive_feedback_path(topic_dir, topic)}"
+    )
+
+
+def run_topic(
+    topic_dir: Path,
+    topic: Topic,
+    permissions: Permissions,
+    max_cycles: int,
+    invocation: Invocation,
+) -> int:
+    """Run this invocation's budget of cycles, accepting or exhausting it."""
+    for _ in range(max_cycles):
+        if topic.next_turn == "rejected":
+            continue_rejected_cycle(topic_dir, topic)
+            invocation.cancellation.raise_if_requested()
+        verdict = run_cycle(topic_dir, topic, permissions, invocation)
+        report_cycle_verdict(topic_dir, topic, verdict, invocation)
+        if verdict == "accept":
+            return 0
+    report_budget_exhausted(topic_dir, topic, max_cycles, invocation)
+    return 1
+
+
 def build_missing_manifest_error(topic_dir: Path, topic_name: str) -> RunnerError:
     return RunnerError(
         f"No topic manifest at {derive_manifest_path(topic_dir)}; "
@@ -1443,13 +1483,16 @@ def build_missing_manifest_error(topic_dir: Path, topic_name: str) -> RunnerErro
 
 
 def run_locked_topic(
-    topic_dir: Path, arguments: argparse.Namespace, invocation: Invocation
+    topic_dir: Path,
+    arguments: argparse.Namespace,
+    max_cycles: int,
+    invocation: Invocation,
 ) -> int:
     topic = load_topic(topic_dir)
     if topic is None:
         raise build_missing_manifest_error(topic_dir, arguments.topic)
-    if is_current_cycle_terminal(topic):
-        refuse_terminal_topic(topic_dir, topic)
+    if topic.next_turn == "accepted":
+        refuse_accepted_topic(topic_dir, topic)
     permissions = read_permissions(arguments)
     if topic.working_dir is None:
         pin_configuration(topic_dir, topic, arguments)
@@ -1457,9 +1500,7 @@ def run_locked_topic(
     else:
         refuse_configuration_change(topic, arguments)
         check_permission_bypasses(topic, permissions)
-    verdict = run_cycle(topic_dir, topic, permissions, invocation)
-    report_cycle_verdict(topic_dir, topic, verdict, invocation)
-    return 0 if verdict == "accept" else 1
+    return run_topic(topic_dir, topic, permissions, max_cycles, invocation)
 
 
 def validate_topic_slug(topic: str) -> None:
@@ -1467,6 +1508,12 @@ def validate_topic_slug(topic: str) -> None:
         raise RunnerError(
             f"Invalid topic {topic!r}: expected a lowercase hyphen-separated slug."
         )
+
+
+def parse_max_cycles(argument: str) -> int:
+    if not argument.isdecimal() or int(argument) < 1:
+        raise RunnerError(f"--max-cycles must be a positive integer, not {argument!r}.")
+    return int(argument)
 
 
 def resolve_agents_repo_root_dir() -> Path:
@@ -1477,8 +1524,9 @@ def resolve_agents_repo_root_dir() -> Path:
 
 
 def run_run_command(arguments: argparse.Namespace, live_output: LiveOutput) -> int:
-    """Run or resume the recorded cycle; never create a topic or its cycles root."""
+    """Run or resume the recorded cycles; never create a topic or its cycles root."""
     validate_topic_slug(arguments.topic)
+    max_cycles = parse_max_cycles(arguments.max_cycles)
     agents_repo_root_dir = resolve_agents_repo_root_dir()
     topic_dir = derive_topic_dir(agents_repo_root_dir, arguments.topic)
     if not os.path.lexists(derive_manifest_path(topic_dir)):
@@ -1487,7 +1535,7 @@ def run_run_command(arguments: argparse.Namespace, live_output: LiveOutput) -> i
         with lock_topic(topic_dir):
             with defer_cancellation() as cancellation:
                 invocation = Invocation(live_output, cancellation)
-                return run_locked_topic(topic_dir, arguments, invocation)
+                return run_locked_topic(topic_dir, arguments, max_cycles, invocation)
     except OSError as error:
         raise RunnerError(f"Cannot run topic {arguments.topic!r}: {error}") from error
 
@@ -1520,6 +1568,7 @@ def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
         help="Run or resume the current cycle of a topic.",
     )
     run_parser.add_argument("--topic", required=True)
+    run_parser.add_argument("--max-cycles", default=str(DEFAULT_MAX_CYCLES))
     run_parser.add_argument("--working-dir")
     run_parser.add_argument("--reviewer-cli")
     run_parser.add_argument("--reviewer-model")

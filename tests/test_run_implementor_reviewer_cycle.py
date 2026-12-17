@@ -2791,8 +2791,11 @@ def build_run_arguments(
     implementor_model: str = "implement-model",
     reviewer_bypass: bool = False,
     implementor_bypass: bool = False,
+    max_cycles: int | str | None = None,
 ) -> list[str]:
     arguments = ["run", "--topic", "widget"]
+    if max_cycles is not None:
+        arguments += ["--max-cycles", str(max_cycles)]
     if working_dir is not None:
         arguments += ["--working-dir", str(working_dir)]
     arguments += [
@@ -2812,6 +2815,20 @@ def build_run_arguments(
     return arguments
 
 
+def queue_successful_continuation(
+    agents: ExternalAgents, cycle_dir: Path, verdict: str = "accept"
+) -> None:
+    agents.queue(
+        AgentOutcome(),
+        AgentOutcome(
+            writes=(
+                (cycle_dir / runner.FEEDBACK_FILENAME, "The checks pass.\n"),
+                (cycle_dir / runner.VERDICT_FILENAME, f'{{"verdict": "{verdict}"}}'),
+            )
+        ),
+    )
+
+
 def queue_successful_cycle(
     agents: ExternalAgents, cycle_dir: Path, verdict: str = "accept"
 ) -> None:
@@ -2823,15 +2840,22 @@ def queue_successful_cycle(
                     "Implement the widget.\n",
                 ),
             )
-        ),
-        AgentOutcome(),
-        AgentOutcome(
-            writes=(
-                (cycle_dir / runner.FEEDBACK_FILENAME, "The checks pass.\n"),
-                (cycle_dir / runner.VERDICT_FILENAME, f'{{"verdict": "{verdict}"}}'),
-            )
-        ),
+        )
     )
+    queue_successful_continuation(agents, cycle_dir, verdict)
+
+
+def queue_cycles(
+    agents: ExternalAgents, topic_dir: Path, decisions: list[str]
+) -> list[Path]:
+    cycle_dirs = [
+        runner.derive_cycle_dir(topic_dir, number)
+        for number in range(1, len(decisions) + 1)
+    ]
+    queue_successful_cycle(agents, cycle_dirs[0], verdict=decisions[0])
+    for cycle_dir, decision in zip(cycle_dirs[1:], decisions[1:]):
+        queue_successful_continuation(agents, cycle_dir, verdict=decision)
+    return cycle_dirs
 
 
 def snapshot_attempt_files(cycle_dir: Path) -> dict[str, bytes]:
@@ -2861,12 +2885,22 @@ def assert_cycle_artefacts_complete(cycle_dir: Path) -> None:
     assert (cycle_dir / runner.VERDICT_FILENAME).is_file()
 
 
-def find_request_with_turn(agents: ExternalAgents, turn: str) -> AgentRequest:
-    return next(
+def find_requests_with_turn(
+    agents: ExternalAgents, turn: str, cycle: int | None = None
+) -> list[AgentRequest]:
+    return [
         request
         for request in agents.requests
-        if request.handoff is not None and request.handoff["turn"] == turn
-    )
+        if request.handoff is not None
+        and request.handoff["turn"] == turn
+        and (cycle is None or request.handoff["cycle"] == cycle)
+    ]
+
+
+def find_request_with_turn(
+    agents: ExternalAgents, turn: str, cycle: int | None = None
+) -> AgentRequest:
+    return find_requests_with_turn(agents, turn, cycle)[0]
 
 
 def arrange_text_pipe(disconnected: bool) -> tuple[io.TextIOWrapper, int | None]:
@@ -3571,43 +3605,310 @@ def test_acceptance_diagnostic_names_the_readable_feedback(
     assert runner.load_topic(topic_dir).next_turn == "accepted"
 
 
-def test_rejection_and_a_bare_rerun_launch_nothing_new(
+@pytest.mark.parametrize(
+    ("decisions", "budget", "expected_status", "expected_turns", "cycle_names"),
+    [
+        (["accept"], 1, 0, ["plan", "implement", "review"], ["cycle-01"]),
+        (["reject"], 1, 1, ["plan", "implement", "review"], ["cycle-01"]),
+        (
+            ["reject", "accept"],
+            2,
+            0,
+            ["plan", "implement", "review", "implement", "review"],
+            ["cycle-01", "cycle-02"],
+        ),
+        (
+            ["reject", "reject"],
+            2,
+            1,
+            ["plan", "implement", "review", "implement", "review"],
+            ["cycle-01", "cycle-02"],
+        ),
+    ],
+)
+def test_review_outcome_and_remaining_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+    decisions: list[str],
+    budget: int,
+    expected_status: int,
+    expected_turns: list[str],
+    cycle_names: list[str],
+) -> None:
+    """Continue rejected work until an acceptance or the invocation budget ends.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay each arranged cycle)
+    -> main (real: pin configuration, then run the budget) -> run_topic (real)
+    -> continue_rejected_cycle (real between cycles) -> run_cycle (real)
+    -> report_cycle_verdict and report_budget_exhausted (real diagnostics).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dirs = queue_cycles(agents, topic_dir, decisions)
+
+    status = runner.main(build_run_arguments(working_dir, max_cycles=budget))
+
+    stderr = capfd.readouterr().err
+    assert status == expected_status
+    assert agents.turns() == expected_turns
+    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == cycle_names
+    assert len(agents.requests) == len(expected_turns)
+    assert [
+        json.loads((cycle_dir / runner.VERDICT_FILENAME).read_text())
+        for cycle_dir in cycle_dirs
+    ] == [{"verdict": decision} for decision in decisions]
+    assert all(
+        (cycle_dir / runner.FEEDBACK_FILENAME).read_text().strip()
+        for cycle_dir in cycle_dirs
+    )
+    last_feedback_path = cycle_dirs[-1] / runner.FEEDBACK_FILENAME
+    if expected_status == 0:
+        assert (
+            f"accepted: topic widget cycle {len(cycle_dirs):02d} "
+            f"feedback {last_feedback_path}" in stderr
+        )
+    else:
+        assert stderr.splitlines()[-2:] == [
+            f"rejected: topic widget cycle {len(cycle_dirs):02d} feedback {last_feedback_path}",
+            f"budget of {budget} cycles exhausted: topic widget last cycle "
+            f"{len(cycle_dirs):02d} rejected, feedback {last_feedback_path}",
+        ]
+
+
+def test_rejected_work_survives_interrupted_continuation(
     monkeypatch: pytest.MonkeyPatch,
     root_dir: Path,
     working_dir: Path,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """Report the rejected cycle and refuse a rerun without allocating a cycle.
+    """Retry a continuation that failed inside the invocation that rejected its cycle.
 
     Relevant call order:
     test
-    -> ExternalAgents (substituted for spawn_process: replay a rejecting cycle)
-    -> main (real: pin configuration and run every turn) -> run_cycle (real)
-    -> main with a bare rerun (real: report the recorded rejection, launch nothing).
+    -> ExternalAgents (substituted for spawn_process: replay an accepting retry and
+       fail the continuation implementation inside the first invocation)
+    -> main with a budget of two (real: pin configuration, reject cycle 01, then
+       record and start continuation cycle 02)
+    -> run_cycle (real) -> execute_turn (real) -> run_session (real: the failed
+       implementation leaves its unconfirmed attempt files)
+    -> main with a bare rerun (real: resume cycle 02 from its unconfirmed
+       implementation and accept it).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 2)
+    cycle_01_feedback_path = cycle_01_dir / runner.FEEDBACK_FILENAME
     agents = ExternalAgents(monkeypatch, topic_dir)
-    queue_successful_cycle(agents, cycle_dir, verdict="reject")
+    queue_successful_cycle(agents, cycle_01_dir, verdict="reject")
+    agents.queue(AgentOutcome(completion="failed"))
+
+    first_status = runner.main(build_run_arguments(working_dir, max_cycles=2))
+
+    interrupted_topic = runner.load_topic(topic_dir)
+    interrupted_snapshot = snapshot_attempt_files(cycle_02_dir)
+    queue_successful_continuation(agents, cycle_02_dir)
+    resumed_status = runner.main(["run", "--topic", "widget"])
+
+    assert (first_status, resumed_status) == (1, 0)
+    assert agents.turns() == [
+        "plan",
+        "implement",
+        "review",
+        "implement",
+        "implement",
+        "review",
+    ]
+    assert (
+        interrupted_topic.current_cycle,
+        interrupted_topic.next_turn,
+        interrupted_topic.feedback_cycle,
+    ) == (2, "implement", 1)
+    continuation_instructions = [
+        request.handoff["read_paths"]["instructions_path"]
+        for request in find_requests_with_turn(agents, "implement", cycle=2)
+    ]
+    assert continuation_instructions == [str(cycle_01_feedback_path)] * 2
+    review_handoff = find_request_with_turn(agents, "review", cycle=2).handoff
+    assert [item["outcome"] for item in review_handoff["implementation_attempts"]] == [
+        "unconfirmed",
+        "confirmed",
+    ]
+    assert_attempt_files_unchanged(cycle_02_dir, interrupted_snapshot)
+    loaded_topic = runner.load_topic(topic_dir)
+    assert loaded_topic.next_turn == "accepted"
+    assert loaded_topic.reviewer.session_id == interrupted_topic.reviewer.session_id
+    assert (
+        loaded_topic.implementor.session_id == interrupted_topic.implementor.session_id
+    )
+
+
+def test_unrecorded_next_directory_leaves_the_confirmed_rejection_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Refuse an unrecorded next directory before recording or launching anything.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: reject cycle 01)
+    -> main with budget one (real: pin configuration and reject cycle 01)
+    -> test creates cycle-02 independently
+    -> main with a bare rerun (real) -> continue_rejected_cycle (real)
+    -> allocate_cycle (real: refuses the unrecorded directory before saving).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_successful_cycle(agents, cycle_01_dir, verdict="reject")
+    assert runner.main(build_run_arguments(working_dir, max_cycles=1)) == 1
+    capfd.readouterr()
+    rejected_topic = runner.load_topic(topic_dir)
+    rejected_snapshot = snapshot_files(cycle_01_dir)
+    requests_before = len(agents.requests)
+    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 2)
+    cycle_02_dir.mkdir()
+    marker_path = cycle_02_dir / "marker.txt"
+    marker_path.write_text("keep")
+
+    status = runner.main(["run", "--topic", "widget"])
+
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert str(cycle_02_dir) in stderr
+    assert runner.load_topic(topic_dir) == rejected_topic
+    assert snapshot_files(cycle_01_dir) == rejected_snapshot
+    assert marker_path.read_text() == "keep"
+    assert len(agents.requests) == requests_before
+
+
+def test_recorded_continuation_with_missing_directory_resumes_from_confirmed_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Recreate a recorded-but-missing continuation and consume its rejection.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: reject cycle 01, then accept
+       the recorded continuation)
+    -> main with budget one (real: pin configuration and reject cycle 01)
+    -> save_topic (real: record what continue_rejected_cycle records before mkdir)
+    -> main with a bare rerun (real) -> run_cycle (real) -> execute_turn (real)
+    -> ensure_current_cycle_dir (real: recreate cycle 02 without planning).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 2)
+    cycle_01_feedback_path = cycle_01_dir / runner.FEEDBACK_FILENAME
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_successful_cycle(agents, cycle_01_dir, verdict="reject")
+    assert runner.main(build_run_arguments(working_dir, max_cycles=1)) == 1
+    capfd.readouterr()
+    rejected_topic = runner.load_topic(topic_dir)
+    runner.save_topic(
+        topic_dir,
+        replace(
+            rejected_topic,
+            current_cycle=2,
+            next_turn="implement",
+            feedback_cycle=1,
+            implementation_attempt=None,
+        ),
+    )
+
+    queue_successful_continuation(agents, cycle_02_dir)
+    status = runner.main(["run", "--topic", "widget"])
+
+    assert status == 0
+    assert agents.turns()[-2:] == ["implement", "review"]
+    implement_request = find_request_with_turn(agents, "implement", cycle=2)
+    assert implement_request.handoff["read_paths"]["instructions_path"] == str(
+        cycle_01_feedback_path
+    )
+    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == [
+        "cycle-01",
+        "cycle-02",
+    ]
+    assert not (cycle_02_dir / runner.REVIEWER_PROMPT_FILENAME).exists()
+    assert list(cycle_02_dir.glob("plan-*")) == []
+    loaded_topic = runner.load_topic(topic_dir)
+    assert loaded_topic.reviewer.session_id == rejected_topic.reviewer.session_id
+    assert loaded_topic.implementor.session_id == rejected_topic.implementor.session_id
+
+
+def test_default_budget_stops_after_five_rejections_and_a_fresh_run_resumes(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Exhaust the default five cycles, then continue at cycle six without planning.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: reject five cycles, then
+       accept the fresh invocation's continuation)
+    -> main (real: pin configuration and exhaust the default budget)
+    -> run_topic (real) -> continue_rejected_cycle (real between cycles)
+    -> report_budget_exhausted (real diagnostic)
+    -> main with a bare rerun (real: record cycle 06 and finish it).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dirs = queue_cycles(agents, topic_dir, ["reject"] * 5)
 
     first_status = runner.main(build_run_arguments(working_dir))
 
-    expected_diagnostic = (
-        f"rejected: topic widget cycle 01 feedback "
-        f"{cycle_dir / runner.FEEDBACK_FILENAME}"
-    )
+    first_stderr = capfd.readouterr().err
+    last_feedback_path = cycle_dirs[-1] / runner.FEEDBACK_FILENAME
     assert first_status == 1
-    assert capfd.readouterr().err.splitlines()[-1] == expected_diagnostic
-    assert runner.load_topic(topic_dir).next_turn == "rejected"
+    assert first_stderr.splitlines()[-1] == (
+        f"budget of 5 cycles exhausted: topic widget last cycle 05 rejected, "
+        f"feedback {last_feedback_path}"
+    )
+    assert (
+        agents.turns() == ["plan", "implement", "review"] + ["implement", "review"] * 4
+    )
+    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == [
+        f"cycle-{number:02d}" for number in range(1, 6)
+    ]
+    exhausted_topic = runner.load_topic(topic_dir)
+    assert (exhausted_topic.current_cycle, exhausted_topic.next_turn) == (5, "rejected")
+    cycle_06_dir = runner.derive_cycle_dir(topic_dir, 6)
+    assert not cycle_06_dir.exists()
 
+    queue_successful_continuation(agents, cycle_06_dir)
     second_status = runner.main(["run", "--topic", "widget"])
 
-    assert second_status == 1
-    assert capfd.readouterr().err.strip() == expected_diagnostic
-    assert agents.turns() == ["plan", "implement", "review"]
-    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == ["cycle-01"]
+    assert second_status == 0
+    assert agents.turns()[-2:] == ["implement", "review"]
+    assert cycle_06_dir.is_dir()
+    assert list(cycle_06_dir.glob("plan-*")) == []
+    assert not (cycle_06_dir / runner.REVIEWER_PROMPT_FILENAME).exists()
+    resumed_topic = runner.load_topic(topic_dir)
+    assert resumed_topic.current_cycle == 6
+    assert resumed_topic.reviewer.session_id == exhausted_topic.reviewer.session_id
+    assert (
+        resumed_topic.implementor.session_id == exhausted_topic.implementor.session_id
+    )
 
 
 def test_bare_rerun_after_acceptance_refuses_and_names_the_feedback(
@@ -3642,6 +3943,147 @@ def test_bare_rerun_after_acceptance_refuses_and_names_the_feedback(
     assert "prepare" in stderr
     assert agents.turns() == ["plan", "implement", "review"]
     assert sorted(path.name for path in topic_dir.glob("cycle-*")) == ["cycle-01"]
+
+
+@pytest.mark.parametrize("budget", ["0", "-1", "two", ""])
+def test_invalid_budget_launches_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+    budget: str,
+) -> None:
+    """Reject an invalid budget before pinning or launching anything.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> main (real) -> parse_max_cycles (real: refuse before loading the manifest).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    prepared_topic = runner.load_topic(topic_dir)
+
+    status = runner.main(build_run_arguments(working_dir, max_cycles=budget))
+
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert "--max-cycles" in stderr
+    assert len(stderr.splitlines()) == 1
+    assert runner.load_topic(topic_dir) == prepared_topic
+    assert agents.requests == []
+
+
+@pytest.mark.parametrize(
+    (
+        "verdict",
+        "trailing_outcomes",
+        "first_max_cycles",
+        "first_status",
+        "prepare_arguments",
+        "new_cycle_number",
+    ),
+    [
+        pytest.param("reject", (), 1, 1, (), 2, id="rejected"),
+        pytest.param("accept", (), 1, 0, (), 2, id="accepted"),
+        pytest.param(
+            "reject",
+            (AgentOutcome(completion="failed"),),
+            2,
+            1,
+            ("--abandon-incomplete-cycle",),
+            3,
+            id="abandoned continuation",
+        ),
+    ],
+)
+def test_prepare_after_a_finished_or_abandoned_cycle_plans_anew_in_the_same_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+    verdict: str,
+    trailing_outcomes: tuple[AgentOutcome, ...],
+    first_max_cycles: int,
+    first_status: int,
+    prepare_arguments: tuple[str, ...],
+    new_cycle_number: int,
+) -> None:
+    """Plan from only the new brief after a finished or abandoned cycle, reusing both sessions.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay the first cycle and,
+       for an abandoned continuation, fail its second implementation)
+    -> main with the arranged budget (real: pin configuration and leave the
+       arranged history)
+    -> main prepare with the arranged arguments (real: allocate the next cycle and
+       clear feedback_cycle)
+    -> main with a bare rerun (real: plan from the new brief in the same sessions).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_successful_cycle(agents, cycle_01_dir, verdict=verdict)
+    agents.queue(*trailing_outcomes)
+
+    status = runner.main(build_run_arguments(working_dir, max_cycles=first_max_cycles))
+
+    assert status == first_status
+    capfd.readouterr()
+    finished_topic = runner.load_topic(topic_dir)
+    earlier_cycle_dirs = [
+        runner.derive_cycle_dir(topic_dir, number)
+        for number in range(1, finished_topic.current_cycle + 1)
+    ]
+    earlier_snapshots = {
+        cycle_dir: snapshot_files(cycle_dir) for cycle_dir in earlier_cycle_dirs
+    }
+
+    assert runner.main(["prepare", "--topic", "widget", *prepare_arguments]) == 0
+    capfd.readouterr()
+
+    for cycle_dir, snapshot in earlier_snapshots.items():
+        assert snapshot_files(cycle_dir) == snapshot
+    prepared_topic = runner.load_topic(topic_dir)
+    new_cycle_dir = runner.derive_cycle_dir(topic_dir, new_cycle_number)
+    second_brief_path = new_cycle_dir / runner.REVIEWER_PROMPT_FILENAME
+    assert prepared_topic.current_cycle == new_cycle_number
+    assert prepared_topic.brief_cycle == new_cycle_number
+    assert prepared_topic.feedback_cycle is None
+    assert prepared_topic.reviewer.session_id == finished_topic.reviewer.session_id
+    assert (
+        prepared_topic.implementor.session_id == finished_topic.implementor.session_id
+    )
+    second_brief_path.write_text("# The new brief\n")
+    queue_successful_cycle(agents, new_cycle_dir)
+
+    second_status = runner.main(["run", "--topic", "widget"])
+
+    assert second_status == 0
+    assert agents.turns()[-3:] == ["plan", "implement", "review"]
+    plan_request = find_request_with_turn(agents, "plan", cycle=new_cycle_number)
+    implement_request = find_request_with_turn(
+        agents, "implement", cycle=new_cycle_number
+    )
+    assert plan_request.handoff["read_paths"] == {
+        "reviewer_prompt_path": str(second_brief_path)
+    }
+    assert implement_request.handoff["read_paths"]["instructions_path"] == str(
+        new_cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
+    )
+    assert (
+        read_option_value(plan_request.command, "--resume")
+        == finished_topic.reviewer.session_id
+    )
+    assert (
+        read_option_value(implement_request.command, "--resume")
+        == finished_topic.implementor.session_id
+    )
 
 
 def test_prepared_cycle_without_a_brief_refuses_before_spawning(
