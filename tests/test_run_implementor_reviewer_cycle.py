@@ -8,7 +8,7 @@ import sys
 import threading
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Literal
 
@@ -2277,3 +2277,495 @@ def test_duplicate_pi_session_files_are_refused_before_spawning(
     assert "Found 2" in str(raised.value)
     assert agents.requests == []
     assert load_session_id(topic_dir) == "pi-established"
+
+
+def arrange_turn_topic(
+    topic_dir: Path,
+    working_dir: Path,
+    next_turn: runner.Progress,
+    **fields: object,
+) -> runner.Topic:
+    topic = runner.Topic(
+        topic="widget",
+        current_cycle=1,
+        next_turn=next_turn,
+        brief_cycle=1,
+        working_dir=working_dir,
+        reviewer=runner.Role("claude", "model-r"),
+        implementor=runner.Role("claude", "model-i"),
+    )
+    topic = replace(topic, **fields)
+    runner.save_topic(topic_dir, topic)
+    return topic
+
+
+def write_cycle_files(cycle_dir: Path, *filenames: str) -> None:
+    cycle_dir.mkdir(parents=True, exist_ok=True)
+    for filename in filenames:
+        (cycle_dir / filename).write_text('{"arranged": true}\n')
+
+
+@pytest.mark.parametrize(
+    "transcript",
+    [
+        None,
+        b"",
+        b"\n\n",
+        b"{}\nnot json\n",
+        b"NaN\n",
+        b'{"a": Infinity}\n',
+        "{}".encode("utf-16-le"),
+        "{}".encode("utf-16"),
+        b"\xef\xbb\xbf{}\n",
+        b"\xff{}\n",
+    ],
+)
+def test_invalid_implementation_transcript_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    transcript: bytes | None,
+) -> None:
+    """Refuse a confirmed implement transcript that is missing or not strict JSONL.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> execute_turn (real: behaviour under test)
+    -> check_turn_inputs (real) -> validate_jsonl (real: reject the transcript).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md")
+    arrange_turn_topic(
+        topic_dir,
+        working_dir,
+        "review",
+        brief_cycle=1,
+        implementation_attempt=1,
+    )
+    attempt = runner.Attempt(cycle_dir, "implement", 1)
+    if transcript is not None:
+        attempt.transcript_path.write_bytes(transcript)
+    manifest_before = runner.derive_manifest_path(topic_dir).read_bytes()
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            runner.execute_turn(
+                topic_dir, runner.load_topic(topic_dir), False, session.invocation
+            )
+
+    assert str(attempt.transcript_path) in str(raised.value)
+    assert agents.requests == []
+    assert not list(cycle_dir.glob("review-*"))
+    assert runner.derive_manifest_path(topic_dir).read_bytes() == manifest_before
+
+
+IMPLEMENT_TRANSCRIPT = b'{"type": "arranged"}\n[1, 2]\n"text"\nnull\n'
+
+
+def arrange_review_cycle(topic_dir: Path, working_dir: Path) -> Path:
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    write_cycle_files(
+        cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md"
+    )
+    (cycle_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+    arrange_turn_topic(topic_dir, working_dir, "review", implementation_attempt=1)
+    return cycle_dir
+
+
+def build_expected_evidence(
+    cycle_dir: Path, number: int, *, confirmed: bool, stderr: bool
+) -> dict[str, object]:
+    return {
+        "number": number,
+        "outcome": "confirmed" if confirmed else "unconfirmed",
+        "transcript_path": str(cycle_dir / f"implement-{number:02d}.jsonl"),
+        "stderr_path": (
+            str(cycle_dir / f"implement-{number:02d}.stderr.txt") if stderr else None
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "verdict_text",
+    [
+        None,
+        "{",
+        "[]",
+        "NaN",
+        '{"verdict":"maybe"}',
+        '{"verdict":true}',
+        '{"verdict":"reject","extra":1}',
+        '{"verdict":"accept","verdict":"reject"}',
+    ],
+)
+def test_invalid_verdict_fails_naming_its_path(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    verdict_text: str | None,
+) -> None:
+    """Refuse anything but the one exact accept or reject verdict record.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay the arranged feedback and
+       verdict through the real cat)
+    -> execute_turn (real: behaviour under test)
+    -> run_session (real) -> validate_turn_outputs (real) -> read_verdict (real: reject
+       the verdict while the feedback itself is accepted).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dir = arrange_review_cycle(topic_dir, working_dir)
+    verdict_path = cycle_dir / "verdict.json"
+    writes = [(cycle_dir / "FEEDBACK.md", "Fix X.\n")]
+    if verdict_text is not None:
+        writes.append((verdict_path, verdict_text))
+    agents.queue(AgentOutcome(writes=tuple(writes)))
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            runner.execute_turn(
+                topic_dir, runner.load_topic(topic_dir), False, session.invocation
+            )
+
+    assert str(verdict_path) in str(raised.value)
+
+
+@pytest.mark.parametrize("verdict", ["accept", "reject"])
+def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    verdict: str,
+) -> None:
+    """Send the reviewer one handoff naming this cycle's inputs and implement evidence.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay the arranged verdict and
+       feedback through the real cat)
+    -> execute_turn (real: behaviour under test)
+    -> check_turn_inputs (real) -> remove_stale_outputs (real) -> allocate_attempt (real)
+    -> write_handoff (real: handoff under test) -> run_session (real)
+    -> validate_turn_outputs (real).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
+    write_cycle_files(
+        cycle_01_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md"
+    )
+    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 2)
+    write_cycle_files(cycle_02_dir, "FEEDBACK.md", "verdict.json")
+    (cycle_02_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+    (cycle_02_dir / "implement-01.stderr.txt").write_text("warn\n")
+    (cycle_02_dir / "implement-02.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+    (cycle_02_dir / "implement-03.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+    (cycle_02_dir / "implement-03.stderr.txt").write_text("warn\n")
+    decoy_dir = runner.derive_cycle_dir(topic_dir, 3)
+    write_cycle_files(decoy_dir, "REVIEWER_PROMPT.md", "FEEDBACK.md")
+    arrange_turn_topic(
+        topic_dir,
+        working_dir,
+        "review",
+        current_cycle=2,
+        brief_cycle=1,
+        feedback_cycle=1,
+        implementation_attempt=3,
+    )
+    agents.queue(
+        AgentOutcome(
+            writes=(
+                (cycle_02_dir / "FEEDBACK.md", "Fix X.\n"),
+                (cycle_02_dir / "verdict.json", f'{{"verdict": "{verdict}"}}'),
+            )
+        )
+    )
+
+    with active_session() as session:
+        result = runner.execute_turn(
+            topic_dir, runner.load_topic(topic_dir), False, session.invocation
+        )
+
+    assert agents.requests[-1].handoff == {
+        "turn": "review",
+        "cycle": 2,
+        "working_dir": str(working_dir),
+        "read_paths": {
+            "reviewer_prompt_path": str(cycle_01_dir / "REVIEWER_PROMPT.md"),
+            "implementor_prompt_path": str(cycle_01_dir / "IMPLEMENTOR_PROMPT.md"),
+            "instructions_path": str(cycle_01_dir / "FEEDBACK.md"),
+        },
+        "implementation_attempts": [
+            build_expected_evidence(cycle_02_dir, 1, confirmed=False, stderr=True),
+            build_expected_evidence(cycle_02_dir, 2, confirmed=False, stderr=False),
+            build_expected_evidence(cycle_02_dir, 3, confirmed=True, stderr=True),
+        ],
+        "write_paths": {
+            "feedback_path": str(cycle_02_dir / "FEEDBACK.md"),
+            "verdict_path": str(cycle_02_dir / "verdict.json"),
+        },
+    }
+    assert result.verdict == verdict
+    assert result.attempt.number == 1
+    assert str(result.attempt.handoff_path) in agents.requests[-1].command[-1]
+    assert len(agents.requests) == 1
+    assert (cycle_02_dir / "FEEDBACK.md").read_text() == "Fix X.\n"
+
+
+def test_implement_handoff_names_the_applicable_brief_after_a_newer_brief(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Follow the newest brief rather than an earlier one or a directory listing.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a successful implement
+       turn through the real cat)
+    -> execute_turn (real: behaviour under test)
+    -> check_turn_inputs (real) -> write_handoff (real: handoff under test)
+    -> run_session (real) -> validate_turn_outputs (real).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    for cycle_number in (1, 3):
+        write_cycle_files(
+            runner.derive_cycle_dir(topic_dir, cycle_number),
+            "REVIEWER_PROMPT.md",
+            "IMPLEMENTOR_PROMPT.md",
+        )
+    arrange_turn_topic(
+        topic_dir, working_dir, "implement", current_cycle=3, brief_cycle=3
+    )
+    agents.queue(AgentOutcome())
+
+    with active_session() as session:
+        result = runner.execute_turn(
+            topic_dir, runner.load_topic(topic_dir), False, session.invocation
+        )
+
+    cycle_03_dir = runner.derive_cycle_dir(topic_dir, 3)
+    handoff = agents.requests[-1].handoff
+    assert handoff["read_paths"] == {
+        "reviewer_prompt_path": str(cycle_03_dir / "REVIEWER_PROMPT.md"),
+        "instructions_path": str(cycle_03_dir / "IMPLEMENTOR_PROMPT.md"),
+    }
+    assert handoff["write_paths"] == {}
+    assert handoff["implementation_attempts"] == []
+    assert str(result.attempt.handoff_path) in agents.requests[-1].command[-1]
+    assert json.loads(result.attempt.handoff_path.read_text()) == handoff
+
+
+@pytest.mark.parametrize("input_state", ["missing", "blank"])
+@pytest.mark.parametrize(
+    "next_turn, omitted_filename, feedback_cycle",
+    [("plan", "REVIEWER_PROMPT.md", None), ("implement", "FEEDBACK.md", 1)],
+)
+def test_missing_or_blank_turn_input_fails_before_spawning(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    input_state: str,
+    next_turn: runner.Progress,
+    omitted_filename: str,
+    feedback_cycle: int | None,
+) -> None:
+    """Refuse a turn whose resolved input is unusable before anything is launched.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> execute_turn (real: behaviour under test)
+    -> check_turn_inputs (real) -> require_non_blank_file (real: reject the input).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    write_cycle_files(
+        cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md"
+    )
+    omitted_path = cycle_dir / omitted_filename
+    if input_state == "blank":
+        omitted_path.write_text("  \n")
+    else:
+        omitted_path.unlink()
+    arrange_turn_topic(topic_dir, working_dir, next_turn, feedback_cycle=feedback_cycle)
+    manifest_before = runner.derive_manifest_path(topic_dir).read_bytes()
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            runner.execute_turn(
+                topic_dir, runner.load_topic(topic_dir), False, session.invocation
+            )
+
+    assert str(omitted_path) in str(raised.value)
+    assert agents.requests == []
+    assert not list(cycle_dir.glob("*-01.*"))
+    assert runner.derive_manifest_path(topic_dir).read_bytes() == manifest_before
+
+
+@pytest.mark.parametrize(
+    "next_turn, stale_filenames",
+    [
+        ("plan", ("IMPLEMENTOR_PROMPT.md",)),
+        ("review", ("FEEDBACK.md", "verdict.json")),
+    ],
+)
+def test_stale_outputs_alone_cannot_pass_a_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    next_turn: runner.Progress,
+    stale_filenames: tuple[str, ...],
+) -> None:
+    """Require this attempt's outputs, never an earlier attempt's leftovers.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay an agent that writes
+       nothing through the real cat)
+    -> execute_turn (real: behaviour under test)
+    -> check_turn_inputs (real) -> remove_stale_outputs (real) -> allocate_attempt (real)
+    -> run_session (real) -> validate_turn_outputs (real: report the missing output).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    write_cycle_files(
+        cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md"
+    )
+    if next_turn == "review":
+        (cycle_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+    for stale_filename in stale_filenames:
+        (cycle_dir / stale_filename).write_text('{"stale": true}\n')
+    (cycle_dir / f"{next_turn}-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+    arrange_turn_topic(
+        topic_dir,
+        working_dir,
+        next_turn,
+        implementation_attempt=1 if next_turn == "review" else None,
+    )
+    agents.queue(AgentOutcome())
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            runner.execute_turn(
+                topic_dir, runner.load_topic(topic_dir), False, session.invocation
+            )
+
+    assert (cycle_dir / f"{next_turn}-02.handoff.json").exists()
+    reported_paths = [
+        path for path in stale_filenames if str(cycle_dir / path) in str(raised.value)
+    ]
+    assert reported_paths == [stale_filenames[0]]
+    for stale_filename in stale_filenames:
+        assert not (cycle_dir / stale_filename).exists()
+    assert len(agents.requests) == 1
+
+
+@pytest.mark.parametrize("verdict", ["accept", "reject"])
+def test_feedback_is_required_for_both_verdicts(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    verdict: str,
+) -> None:
+    """Refuse a review that writes a verdict but no feedback.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay the arranged verdict
+       through the real cat)
+    -> execute_turn (real: behaviour under test)
+    -> run_session (real) -> validate_turn_outputs (real) -> require_non_blank_file
+       (real: reject the missing feedback before the verdict is read).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dir = arrange_review_cycle(topic_dir, working_dir)
+    agents.queue(
+        AgentOutcome(
+            writes=((cycle_dir / "verdict.json", f'{{"verdict": "{verdict}"}}'),)
+        )
+    )
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            runner.execute_turn(
+                topic_dir, runner.load_topic(topic_dir), False, session.invocation
+            )
+
+    assert str(cycle_dir / "FEEDBACK.md") in str(raised.value)
+
+
+def test_native_failure_fails_even_when_outputs_are_valid(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Never accept a turn whose native completion record reports failure.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a failed completion with
+       exit status 0 through the real cat)
+    -> execute_turn (real: behaviour under test)
+    -> run_session (real) -> run_process (real) -> NativeStream (real)
+    -> confirm_native_success (real: fail before the valid transcript is validated).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md")
+    arrange_turn_topic(topic_dir, working_dir, "implement")
+    agents.queue(AgentOutcome(completion="failed", exit_status=0))
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            runner.execute_turn(
+                topic_dir, runner.load_topic(topic_dir), False, session.invocation
+            )
+
+    assert "completion failed" in str(raised.value)
+    runner.validate_jsonl(cycle_dir / "implement-01.jsonl")
+
+
+def test_plan_handoff_asks_only_for_the_implementor_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Send the reviewer a plan handoff that reads the brief and writes one prompt.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay the arranged implementor
+       prompt through the real cat)
+    -> execute_turn (real: behaviour under test)
+    -> check_turn_inputs (real) -> write_handoff (real: handoff under test)
+    -> run_session (real) -> validate_turn_outputs (real).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md")
+    arrange_turn_topic(topic_dir, working_dir, "plan")
+    agents.queue(
+        AgentOutcome(
+            writes=((cycle_dir / "IMPLEMENTOR_PROMPT.md", "Implement the fix.\n"),)
+        )
+    )
+
+    with active_session() as session:
+        result = runner.execute_turn(
+            topic_dir, runner.load_topic(topic_dir), False, session.invocation
+        )
+
+    handoff = agents.requests[-1].handoff
+    assert handoff["read_paths"] == {
+        "reviewer_prompt_path": str(cycle_dir / "REVIEWER_PROMPT.md")
+    }
+    assert handoff["write_paths"] == {
+        "implementor_prompt_path": str(cycle_dir / "IMPLEMENTOR_PROMPT.md")
+    }
+    assert handoff["implementation_attempts"] == []
+    assert result.verdict is None
+    assert (cycle_dir / "IMPLEMENTOR_PROMPT.md").read_text() == "Implement the fix.\n"
+    assert len(agents.requests) == 1
