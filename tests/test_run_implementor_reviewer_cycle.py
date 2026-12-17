@@ -1,9 +1,14 @@
+import io
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
+import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 
 import pytest
 
@@ -12,6 +17,11 @@ RUNNER_PATH = SKILL_DIR / "run_implementor_reviewer_cycle.py"
 sys.path.insert(0, str(SKILL_DIR))
 
 import run_implementor_reviewer_cycle as runner  # noqa: E402
+
+pytestmark = pytest.mark.filterwarnings(
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+)
 
 
 @pytest.fixture
@@ -44,6 +54,128 @@ def invoke_prepare(root_dir: Path) -> Callable[..., subprocess.CompletedProcess[
         return invoke(environment, topic, *arguments)
 
     return prepare
+
+
+@pytest.fixture
+def working_dir(tmp_path: Path) -> Path:
+    working_dir = tmp_path / "work tree"
+    working_dir.mkdir()
+    return working_dir
+
+
+@pytest.fixture
+def cycle_dir(tmp_path: Path) -> Path:
+    cycle_dir = tmp_path / "cycle-01"
+    cycle_dir.mkdir()
+    return cycle_dir
+
+
+@dataclass(frozen=True)
+class RunResult:
+    attempt: runner.Attempt
+    exit_status: int
+    live_stdout: bytes
+    live_stderr: bytes
+
+
+class BackgroundThread:
+    """Run one blocking step concurrently and report its failure to the test."""
+
+    def __init__(self, target: Callable[..., None], *arguments: object) -> None:
+        self._failure: BaseException | None = None
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(target, *arguments),
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self, target: Callable[..., None], *arguments: object) -> None:
+        try:
+            target(*arguments)
+        except BaseException as failure:
+            self._failure = failure
+
+    def join(self) -> None:
+        self._thread.join(timeout=10)
+        assert not self._thread.is_alive(), "The helper did not finish in ten seconds."
+        if self._failure is not None:
+            raise self._failure
+
+
+def build_invocation(
+    stdout: BinaryIO,
+    stderr: BinaryIO,
+    cancellation: runner.Cancellation,
+) -> runner.Invocation:
+    return runner.Invocation(runner.LiveOutput(stdout, stderr), cancellation)
+
+
+def run_attempt(
+    command: list[str],
+    working_dir: Path,
+    cycle_dir: Path,
+    *,
+    mirror_stdout: bool = True,
+    on_stdout_line: Callable[[bytes], None] | None = None,
+) -> RunResult:
+    attempt = runner.allocate_attempt(cycle_dir, "plan")
+    live_stdout = io.BytesIO()
+    live_stderr = io.BytesIO()
+    with runner.defer_cancellation() as cancellation:
+        invocation = build_invocation(live_stdout, live_stderr, cancellation)
+        exit_status = runner.run_process(
+            command,
+            working_dir,
+            attempt.transcript_path,
+            attempt.stderr_path,
+            invocation,
+            mirror_stdout=mirror_stdout,
+            on_stdout_line=on_stdout_line,
+        )
+    return RunResult(
+        attempt=attempt,
+        exit_status=exit_status,
+        live_stdout=live_stdout.getvalue(),
+        live_stderr=live_stderr.getvalue(),
+    )
+
+
+class SpawnRecorder:
+    """Wraps the real spawn_process so tests can inspect every child and signal the runner at launch."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.children: list[subprocess.Popen[bytes]] = []
+        self.signal_at_launch: signal.Signals | None = None
+        self._real_spawn_process = runner.spawn_process
+        monkeypatch.setattr(runner, "spawn_process", self._spawn_process)
+
+    def _spawn_process(
+        self, command: list[str], working_dir: Path
+    ) -> subprocess.Popen[bytes]:
+        process = self._real_spawn_process(command, working_dir)
+        self.children.append(process)
+        if self.signal_at_launch is not None:
+            os.kill(os.getpid(), self.signal_at_launch)
+        return process
+
+
+@pytest.fixture
+def spawn_recorder(monkeypatch: pytest.MonkeyPatch) -> SpawnRecorder:
+    return SpawnRecorder(monkeypatch)
+
+
+def arrange_fifo_cat(tmp_path: Path) -> tuple[list[str], Path]:
+    fifo_path = tmp_path / "stream.fifo"
+    os.mkfifo(fifo_path)
+    arguments_path = tmp_path / "arguments.txt"
+    arguments_path.write_text(f"{fifo_path}\n")
+    return ["xargs", "-d", "\n", "-a", str(arguments_path), "cat"], fifo_path
+
+
+def wait_until_recorded(cancellation: runner.Cancellation) -> None:
+    readable, _, _ = select.select([cancellation.wakeup_fd], [], [], 10)
+    assert readable, "The signal was not recorded within ten seconds."
 
 
 def snapshot_files(directory_path: Path) -> dict[str, bytes]:
@@ -555,3 +687,421 @@ def test_save_and_load_topic_round_trip_every_field(tmp_path: Path) -> None:
         "session_id": None,
     }
     assert runner.load_topic(tmp_path / "missing") is None
+
+
+def test_allocate_attempt_numbers_past_history_per_turn_and_cycle(
+    cycle_dir: Path,
+) -> None:
+    first = runner.allocate_attempt(cycle_dir, "plan")
+    first.transcript_path.write_bytes(b"first transcript")
+    second = runner.allocate_attempt(cycle_dir, "plan")
+    second.transcript_path.write_bytes(b"second transcript")
+    interrupted = cycle_dir / "plan-03.jsonl"
+    interrupted.write_bytes(b"interrupted transcript")
+
+    next_attempt = runner.allocate_attempt(cycle_dir, "plan")
+    implement_attempt = runner.allocate_attempt(cycle_dir, "implement")
+    other_cycle_dir = cycle_dir.parent / "cycle-02"
+    other_cycle_dir.mkdir()
+    other_cycle_attempt = runner.allocate_attempt(other_cycle_dir, "plan")
+
+    assert (first.number, second.number, next_attempt.number) == (1, 2, 4)
+    assert implement_attempt.number == 1
+    assert other_cycle_attempt.number == 1
+    assert first.transcript_path.name == "plan-01.jsonl"
+    assert first.stderr_path.name == "plan-01.stderr.txt"
+    assert first.handoff_path.name == "plan-01.handoff.json"
+    assert first.chat_stdout_path.name == "plan-01.create-chat.stdout.txt"
+    assert first.chat_stderr_path.name == "plan-01.create-chat.stderr.txt"
+    assert first.transcript_path.read_bytes() == b"first transcript"
+    assert second.transcript_path.read_bytes() == b"second transcript"
+    assert interrupted.read_bytes() == b"interrupted transcript"
+    assert next_attempt.transcript_path.read_bytes() == b""
+    assert next_attempt.stderr_path.read_bytes() == b""
+
+
+def test_run_process_captures_a_non_zero_exit_and_both_streams(
+    tmp_path: Path,
+    working_dir: Path,
+    cycle_dir: Path,
+) -> None:
+    output_path = tmp_path / "output.txt"
+    expected_output = b"captured stdout\n"
+    output_path.write_bytes(expected_output)
+    missing_path = tmp_path / "missing-input.txt"
+
+    result = run_attempt(
+        ["cat", str(output_path), str(missing_path)],
+        working_dir,
+        cycle_dir,
+    )
+
+    assert result.exit_status == 1
+    assert result.attempt.transcript_path.read_bytes() == expected_output
+    stderr_bytes = result.attempt.stderr_path.read_bytes()
+    assert missing_path.name.encode() in stderr_bytes
+    assert result.live_stdout == expected_output
+    assert result.live_stderr == stderr_bytes
+
+
+def test_run_process_observes_stdout_lines_before_the_stream_ends(
+    tmp_path: Path,
+    working_dir: Path,
+    cycle_dir: Path,
+) -> None:
+    command, fifo_path = arrange_fifo_cat(tmp_path)
+    first_line_observed = threading.Event()
+    observed_lines: list[bytes] = []
+
+    def observe_line(line: bytes) -> None:
+        observed_lines.append(line)
+        first_line_observed.set()
+
+    def stream_two_lines() -> None:
+        with fifo_path.open("wb") as fifo_file:
+            fifo_file.write(b"first\n")
+            fifo_file.flush()
+            assert first_line_observed.wait(timeout=10)
+            fifo_file.write(b"second\n")
+            fifo_file.flush()
+
+    writer = BackgroundThread(stream_two_lines)
+
+    result = run_attempt(
+        command,
+        working_dir,
+        cycle_dir,
+        on_stdout_line=observe_line,
+    )
+    writer.join()
+
+    assert result.exit_status == 0
+    assert observed_lines == [b"first", b"second"]
+    assert result.attempt.transcript_path.read_bytes() == b"first\nsecond\n"
+
+
+def test_run_process_keeps_both_streams_flowing_under_pressure(
+    tmp_path: Path,
+    working_dir: Path,
+    cycle_dir: Path,
+) -> None:
+    big_path = tmp_path / "big.txt"
+    big_content = b"streamed stdout line " * 8192
+    big_path.write_bytes(big_content)
+    missing_paths = [
+        tmp_path / f"missing-{number:04d}.txt" for number in range(2000)
+    ]
+    command = [
+        "cat",
+        str(big_path),
+        *(str(missing_path) for missing_path in missing_paths),
+        str(big_path),
+    ]
+
+    result = run_attempt(command, working_dir, cycle_dir)
+
+    assert result.exit_status == 1
+    expected_stdout = big_content * 2
+    stderr_bytes = result.attempt.stderr_path.read_bytes()
+    assert len(expected_stdout) > 65536
+    assert len(stderr_bytes) > 65536
+    assert result.attempt.transcript_path.read_bytes() == expected_stdout
+    assert result.live_stdout == expected_stdout
+    assert result.live_stderr == stderr_bytes
+    assert stderr_bytes.count(b"\n") == len(missing_paths)
+    for missing_path in missing_paths:
+        assert missing_path.name.encode() in stderr_bytes
+
+
+def test_run_process_can_keep_stdout_out_of_the_live_sink(
+    tmp_path: Path,
+    working_dir: Path,
+    cycle_dir: Path,
+) -> None:
+    output_path = tmp_path / "output.txt"
+    expected_output = b"file contents\n"
+    output_path.write_bytes(expected_output)
+
+    result = run_attempt(
+        ["cat", str(output_path)],
+        working_dir,
+        cycle_dir,
+        mirror_stdout=False,
+    )
+
+    assert result.exit_status == 0
+    assert result.live_stdout == b""
+    assert result.attempt.transcript_path.read_bytes() == expected_output
+
+
+def test_run_process_frames_an_unterminated_final_line(
+    tmp_path: Path,
+    working_dir: Path,
+    cycle_dir: Path,
+) -> None:
+    output_path = tmp_path / "output.txt"
+    expected_output = b"first line\nsecond line"
+    output_path.write_bytes(expected_output)
+    observed_lines: list[bytes] = []
+
+    result = run_attempt(
+        ["cat", str(output_path)],
+        working_dir,
+        cycle_dir,
+        on_stdout_line=observed_lines.append,
+    )
+
+    assert result.exit_status == 0
+    assert observed_lines == [b"first line", b"second line"]
+    assert result.attempt.transcript_path.read_bytes() == expected_output
+
+
+@pytest.mark.parametrize("signal_number", [signal.SIGTERM, signal.SIGINT])
+def test_run_process_honours_a_signal_recorded_before_launch(
+    working_dir: Path,
+    cycle_dir: Path,
+    spawn_recorder: SpawnRecorder,
+    signal_number: signal.Signals,
+) -> None:
+    """Honour a recorded signal before any process is launched.
+
+    Relevant call order:
+    test
+    -> defer_cancellation (real: install the signal handlers)
+    -> os.kill (real: record SIGTERM or SIGINT before the turn)
+    -> run_process (real: behaviour under test)
+    -> spawn_process (wrapped by SpawnRecorder: prove that no child is started).
+    """
+    attempt = runner.allocate_attempt(cycle_dir, "plan")
+    with runner.defer_cancellation() as cancellation:
+        os.kill(os.getpid(), signal_number)
+        wait_until_recorded(cancellation)
+        invocation = build_invocation(io.BytesIO(), io.BytesIO(), cancellation)
+
+        with pytest.raises(runner.Cancelled, match=signal_number.name):
+            runner.run_process(
+                ["cat"],
+                working_dir,
+                attempt.transcript_path,
+                attempt.stderr_path,
+                invocation,
+            )
+
+    assert spawn_recorder.children == []
+    assert attempt.transcript_path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("disconnected", [None, "stdout", "stderr", "both"])
+def test_process_retains_both_streams_after_disconnect(
+    tmp_path: Path,
+    working_dir: Path,
+    cycle_dir: Path,
+    disconnected: str | None,
+) -> None:
+    """Keep every captured byte after a live reader disconnects.
+
+    Relevant call order:
+    test
+    -> defer_cancellation (real: no signal is sent)
+    -> run_process (real: behaviour under test)
+    -> spawn_process (real) -> cat (real: writes stdout and stderr).
+    """
+    output_path = tmp_path / "output.txt"
+    expected_output = b"retained stdout\n"
+    output_path.write_bytes(expected_output)
+    missing_path = tmp_path / "missing-input.txt"
+    attempt = runner.allocate_attempt(cycle_dir, "plan")
+    sinks: dict[str, BinaryIO] = {}
+    reader_fds: list[int] = []
+    for name in ("stdout", "stderr"):
+        read_fd, write_fd = os.pipe()
+        if disconnected in (name, "both"):
+            os.close(read_fd)
+        else:
+            reader_fds.append(read_fd)
+        sinks[name] = os.fdopen(write_fd, "wb")
+    try:
+        with runner.defer_cancellation() as cancellation:
+            invocation = build_invocation(
+                sinks["stdout"],
+                sinks["stderr"],
+                cancellation,
+            )
+            exit_status = runner.run_process(
+                ["cat", str(output_path), str(missing_path)],
+                working_dir,
+                attempt.transcript_path,
+                attempt.stderr_path,
+                invocation,
+            )
+    finally:
+        for sink in sinks.values():
+            sink.close()
+        for reader_fd in reader_fds:
+            os.close(reader_fd)
+
+    assert exit_status == 1
+    assert attempt.transcript_path.read_bytes() == expected_output
+    assert missing_path.name.encode() in attempt.stderr_path.read_bytes()
+
+
+def test_child_cannot_read_operator_input(
+    working_dir: Path,
+    cycle_dir: Path,
+) -> None:
+    original_stdin_fd = os.dup(0)
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"operator input\n")
+    os.close(write_fd)
+    os.dup2(read_fd, 0)
+    try:
+        result = run_attempt(["cat"], working_dir, cycle_dir)
+    finally:
+        os.dup2(original_stdin_fd, 0)
+        os.close(original_stdin_fd)
+
+    assert result.exit_status == 0
+    assert result.attempt.transcript_path.read_bytes() == b""
+    assert os.read(read_fd, 100) == b"operator input\n"
+    os.close(read_fd)
+
+
+ABORT_EXCEPTIONS: dict[str, type[BaseException]] = {
+    "SIGTERM at launch": runner.Cancelled,
+    "SIGTERM": runner.Cancelled,
+    "SIGINT": runner.Cancelled,
+    "disk": OSError,
+    "observer": RuntimeError,
+}
+
+
+@pytest.mark.parametrize(
+    "abort",
+    ["SIGTERM at launch", "SIGTERM", "SIGINT", "disk", "observer"],
+)
+def test_abort_empties_the_process_group_and_keeps_captured_output(
+    tmp_path: Path,
+    working_dir: Path,
+    cycle_dir: Path,
+    spawn_recorder: SpawnRecorder,
+    abort: str,
+) -> None:
+    """Stop one attempt without leaving any descendant of its group behind.
+
+    Relevant call order:
+    test
+    -> defer_cancellation (real: record the first SIGINT/SIGTERM)
+    -> run_process (real: behaviour under test)
+    -> spawn_process (wrapped by SpawnRecorder: record the child; the at-launch
+       case signals the runner immediately after the real spawn returns)
+    -> xargs (real: group leader) -> cat (real: grandchild reading the FIFO)
+    -> abort_process_group (real: SIGTERM, bounded grace, SIGKILL, reap)
+    -> empty_process_group (real: wait until the group holds no process).
+    """
+    command, fifo_path = arrange_fifo_cat(tmp_path)
+    captured_line = b"captured before the abort\n"
+    attempt = runner.allocate_attempt(cycle_dir, "plan")
+    stdout_path = Path("/dev/full") if abort == "disk" else attempt.transcript_path
+    stop_writing = threading.Event()
+    stdout_read_fd, stdout_write_fd = os.pipe()
+    stdout_sink = os.fdopen(stdout_write_fd, "wb")
+
+    def write_and_hold() -> None:
+        with fifo_path.open("wb") as fifo_file:
+            fifo_file.write(captured_line)
+            fifo_file.flush()
+            assert stop_writing.wait(timeout=10)
+
+    def signal_after_mirror() -> None:
+        observed = b""
+        while captured_line not in observed:
+            readable, _, _ = select.select([stdout_read_fd], [], [], 10)
+            assert readable, "The mirrored line did not arrive in ten seconds."
+            chunk = os.read(stdout_read_fd, 4096)
+            assert chunk, "The live stdout sink closed before the line arrived."
+            observed += chunk
+        os.kill(os.getpid(), signal.Signals[abort])
+
+    def raise_from_observer(line: bytes) -> None:
+        raise RuntimeError("The stdout observer failed.")
+
+    if abort == "SIGTERM at launch":
+        spawn_recorder.signal_at_launch = signal.SIGTERM
+    previous_handlers = {
+        signal_number: signal.getsignal(signal_number)
+        for signal_number in (signal.SIGINT, signal.SIGTERM)
+    }
+    writer = (
+        BackgroundThread(write_and_hold)
+        if abort != "SIGTERM at launch"
+        else None
+    )
+    observer = (
+        BackgroundThread(signal_after_mirror)
+        if abort in ("SIGTERM", "SIGINT")
+        else None
+    )
+    try:
+        with runner.defer_cancellation() as cancellation:
+            invocation = build_invocation(
+                stdout_sink,
+                io.BytesIO(),
+                cancellation,
+            )
+            try:
+                with pytest.raises(ABORT_EXCEPTIONS[abort]) as raised:
+                    runner.run_process(
+                        command,
+                        working_dir,
+                        stdout_path,
+                        attempt.stderr_path,
+                        invocation,
+                        on_stdout_line=(
+                            raise_from_observer if abort == "observer" else None
+                        ),
+                    )
+            finally:
+                stop_writing.set()
+        if writer is not None:
+            writer.join()
+        if observer is not None:
+            observer.join()
+
+        child = spawn_recorder.children[0]
+        assert child.returncode is not None
+        with pytest.raises(ProcessLookupError):
+            os.killpg(child.pid, 0)
+        if abort in ("SIGTERM", "SIGINT"):
+            assert signal.Signals[abort].name in str(raised.value)
+        if abort in ("SIGTERM", "SIGINT", "observer"):
+            assert attempt.transcript_path.read_bytes() == captured_line
+        for signal_number, previous_handler in previous_handlers.items():
+            assert signal.getsignal(signal_number) == previous_handler
+    finally:
+        stdout_sink.close()
+        os.close(stdout_read_fd)
+
+
+def test_prepare_survives_disconnected_stdout_and_stderr(root_dir: Path) -> None:
+    environment = os.environ.copy()
+    environment["AGENTS_REPO_ROOT"] = str(root_dir)
+    process = subprocess.Popen(
+        [sys.executable, str(RUNNER_PATH), "prepare", "--topic", "widget"],
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    process.stdout.close()
+    process.stderr.close()
+
+    returncode = process.wait(timeout=10)
+
+    topic_dir = root_dir / ".cycles" / "widget"
+    assert returncode == 0
+    assert (topic_dir / "cycle-01").is_dir()
+    assert runner.load_topic(topic_dir) == runner.Topic(
+        topic="widget",
+        current_cycle=1,
+        next_turn="plan",
+        brief_cycle=1,
+    )

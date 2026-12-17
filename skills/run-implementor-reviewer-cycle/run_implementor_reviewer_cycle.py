@@ -3,21 +3,31 @@ import fcntl
 import json
 import os
 import re
+import selectors
+import signal
+import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, get_args
+from types import FrameType
+from typing import Any, BinaryIO, Literal, get_args
 
 CliName = Literal["agent", "pi", "codex", "claude"]
 Progress = Literal["plan", "implement", "review", "accepted", "rejected"]
+TurnName = Literal["plan", "implement", "review"]
 
 TOPIC_SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 CYCLES_DIRECTORY_NAME = ".cycles"
 MANIFEST_FILENAME = "topic.json"
 LOCK_FILENAME = "lock"
+STREAM_READ_SIZE = 65536
+ABORT_GRACE_SECONDS = 3.0
+PROCESS_GROUP_EMPTY_TIMEOUT_SECONDS = 5.0
+PROCESS_GROUP_POLL_SECONDS = 0.01
 
 
 @dataclass
@@ -42,6 +52,10 @@ class Topic:
 
 class RunnerError(Exception):
     """An expected failure: main reports it as one concise stderr line and returns 1."""
+
+
+class Cancelled(RunnerError):
+    """SIGINT or SIGTERM was honoured at a safe point; the message names the signal."""
 
 
 def derive_topic_dir(agents_repo_root_dir: Path, topic: str) -> Path:
@@ -237,6 +251,324 @@ def prepare_topic(topic_dir: Path, abandon_incomplete_cycle: bool) -> Path:
     )
 
 
+def derive_attempt_path(
+    cycle_dir: Path, turn: TurnName, number: int, suffix: str
+) -> Path:
+    return cycle_dir / f"{turn}-{number:02d}{suffix}"
+
+
+@dataclass(frozen=True)
+class Attempt:
+    cycle_dir: Path
+    turn: TurnName
+    number: int
+
+    @property
+    def transcript_path(self) -> Path:
+        return derive_attempt_path(self.cycle_dir, self.turn, self.number, ".jsonl")
+
+    @property
+    def stderr_path(self) -> Path:
+        return derive_attempt_path(
+            self.cycle_dir, self.turn, self.number, ".stderr.txt"
+        )
+
+    @property
+    def handoff_path(self) -> Path:
+        return derive_attempt_path(
+            self.cycle_dir, self.turn, self.number, ".handoff.json"
+        )
+
+    @property
+    def chat_stdout_path(self) -> Path:
+        return derive_attempt_path(
+            self.cycle_dir, self.turn, self.number, ".create-chat.stdout.txt"
+        )
+
+    @property
+    def chat_stderr_path(self) -> Path:
+        return derive_attempt_path(
+            self.cycle_dir, self.turn, self.number, ".create-chat.stderr.txt"
+        )
+
+
+def find_next_attempt_number(cycle_dir: Path, turn: TurnName) -> int:
+    """One past every attempt file of this turn already in the cycle directory."""
+    prefix = f"{turn}-"
+    highest_number = 0
+    with os.scandir(cycle_dir) as entries:
+        for entry in entries:
+            if not entry.name.startswith(prefix) or not entry.is_file():
+                continue
+            number_text, separator, _ = entry.name[len(prefix) :].partition(".")
+            if not separator or not number_text.isdecimal():
+                continue
+            highest_number = max(highest_number, int(number_text))
+    return highest_number + 1
+
+
+def allocate_attempt(cycle_dir: Path, turn: TurnName) -> Attempt:
+    """Reserve the next attempt number by creating its transcript, then its stderr.
+
+    An interruption between the two creations leaves a lone transcript that still
+    consumes the number, so history is never overwritten.
+    """
+    attempt = Attempt(
+        cycle_dir=cycle_dir,
+        turn=turn,
+        number=find_next_attempt_number(cycle_dir, turn),
+    )
+    for attempt_path in (attempt.transcript_path, attempt.stderr_path):
+        attempt_path.touch(exist_ok=False)
+    return attempt
+
+
+class LiveSink:
+    """A binary sink that stops writing and points at /dev/null once its reader leaves."""
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+        self._is_open = True
+
+    def write(self, chunk: bytes) -> None:
+        if not self._is_open:
+            return
+        try:
+            self._stream.write(chunk)
+            self._stream.flush()
+        except BrokenPipeError:
+            self._disable()
+
+    def _disable(self) -> None:
+        self._is_open = False
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull_fd, self._stream.fileno())
+        finally:
+            os.close(devnull_fd)
+
+
+class LiveOutput:
+    """Invocation-scoped live sinks over binary stdout and stderr; see the failure policy."""
+
+    def __init__(self, stdout: BinaryIO, stderr: BinaryIO) -> None:
+        self._stdout = LiveSink(stdout)
+        self._stderr = LiveSink(stderr)
+
+    def write_stdout(self, chunk: bytes) -> None:
+        self._stdout.write(chunk)
+
+    def write_stderr(self, chunk: bytes) -> None:
+        self._stderr.write(chunk)
+
+    def report(self, message: str) -> None:
+        self.write_stderr(f"{message}\n".encode())
+
+
+class Cancellation:
+    """Records SIGINT/SIGTERM without interrupting Python code and exposes a wakeup descriptor."""
+
+    def __init__(self, wakeup_fd: int, wakeup_write_fd: int) -> None:
+        self.wakeup_fd = wakeup_fd
+        self._wakeup_write_fd = wakeup_write_fd
+        self._recorded_signal: str | None = None
+
+    def record(self, signal_number: int) -> None:
+        if self._recorded_signal is not None:
+            return
+        self._recorded_signal = signal.Signals(signal_number).name
+        os.write(self._wakeup_write_fd, b"\x00")
+
+    def raise_if_requested(self) -> None:
+        if self._recorded_signal is None:
+            return
+        raise Cancelled(f"{self._recorded_signal} received; stopped at a safe point.")
+
+
+@dataclass(frozen=True)
+class Invocation:
+    live_output: LiveOutput
+    cancellation: Cancellation
+
+
+@contextmanager
+def defer_cancellation() -> Iterator[Cancellation]:
+    """Record SIGINT and SIGTERM for the enclosing body instead of interrupting it."""
+    wakeup_read_fd, wakeup_write_fd = os.pipe()
+    os.set_blocking(wakeup_read_fd, False)
+    os.set_blocking(wakeup_write_fd, False)
+    cancellation = Cancellation(wakeup_read_fd, wakeup_write_fd)
+
+    def record_signal(signal_number: int, frame: FrameType | None) -> None:
+        cancellation.record(signal_number)
+
+    previous_handlers = {
+        signal_number: signal.signal(signal_number, record_signal)
+        for signal_number in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        yield cancellation
+    finally:
+        for signal_number, previous_handler in previous_handlers.items():
+            signal.signal(signal_number, previous_handler)
+        os.close(wakeup_read_fd)
+        os.close(wakeup_write_fd)
+
+
+class LineFramer:
+    """Splits raw stdout chunks into lines without interpreting their bytes."""
+
+    def __init__(self, on_line: Callable[[bytes], None] | None) -> None:
+        self._on_line = on_line
+        self._pending = bytearray()
+
+    def feed(self, chunk: bytes) -> None:
+        self._pending.extend(chunk)
+        while (newline_index := self._pending.find(b"\n")) >= 0:
+            line = bytes(self._pending[:newline_index])
+            del self._pending[: newline_index + 1]
+            self._deliver(line)
+
+    def finish(self) -> None:
+        if not self._pending:
+            return
+        line = bytes(self._pending)
+        self._pending.clear()
+        self._deliver(line)
+
+    def _deliver(self, line: bytes) -> None:
+        if self._on_line is not None:
+            self._on_line(line)
+
+
+def spawn_process(command: list[str], working_dir: Path) -> subprocess.Popen[bytes]:
+    """The only place that starts an external program; no child can read operator input."""
+    return subprocess.Popen(
+        command,
+        cwd=working_dir,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+
+def empty_process_group(process_group_id: int) -> None:
+    """Kill whatever remains of the group and wait, bounded, until it disappears."""
+    try:
+        os.killpg(process_group_id, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + PROCESS_GROUP_EMPTY_TIMEOUT_SECONDS
+    while True:
+        try:
+            os.killpg(process_group_id, 0)
+        except ProcessLookupError:
+            return
+        if time.monotonic() >= deadline:
+            raise RunnerError(
+                f"Process group {process_group_id} did not empty within "
+                f"{PROCESS_GROUP_EMPTY_TIMEOUT_SECONDS} seconds."
+            )
+        time.sleep(PROCESS_GROUP_POLL_SECONDS)
+
+
+def abort_process_group(process: subprocess.Popen[bytes]) -> None:
+    """Stop the child's whole group, reap its leader and wait until the group empties."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=ABORT_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+    empty_process_group(process.pid)
+
+
+def pump_streams(
+    process: subprocess.Popen[bytes],
+    stdout_file: BinaryIO,
+    stderr_file: BinaryIO,
+    invocation: Invocation,
+    mirror_stdout: bool,
+    on_stdout_line: Callable[[bytes], None] | None,
+) -> None:
+    stdout_fd = process.stdout.fileno()
+    stderr_fd = process.stderr.fileno()
+    wakeup_fd = invocation.cancellation.wakeup_fd
+    selector = selectors.DefaultSelector()
+    selector.register(stdout_fd, selectors.EVENT_READ)
+    selector.register(stderr_fd, selectors.EVENT_READ)
+    selector.register(wakeup_fd, selectors.EVENT_READ)
+    framer = LineFramer(on_stdout_line)
+    remaining_stream_fds = {stdout_fd, stderr_fd}
+    try:
+        while remaining_stream_fds:
+            for key, _ in selector.select():
+                if key.fd == wakeup_fd:
+                    invocation.cancellation.raise_if_requested()
+                    continue
+                chunk = os.read(key.fd, STREAM_READ_SIZE)
+                if not chunk:
+                    selector.unregister(key.fd)
+                    remaining_stream_fds.discard(key.fd)
+                elif key.fd == stdout_fd:
+                    stdout_file.write(chunk)
+                    if mirror_stdout:
+                        invocation.live_output.write_stdout(chunk)
+                    framer.feed(chunk)
+                else:
+                    stderr_file.write(chunk)
+                    invocation.live_output.write_stderr(chunk)
+        framer.finish()
+    finally:
+        selector.close()
+
+
+def run_process(
+    command: list[str],
+    working_dir: Path,
+    stdout_path: Path,
+    stderr_path: Path,
+    invocation: Invocation,
+    *,
+    mirror_stdout: bool = True,
+    on_stdout_line: Callable[[bytes], None] | None = None,
+) -> int:
+    """Run one attempt to completion, retaining both streams and leaving no descendant.
+
+    Cancellation is honoured before the spawn and on every selector pass; any abort
+    while the child exists stops its whole process group before the exception leaves.
+    """
+    invocation.cancellation.raise_if_requested()
+    with (
+        stdout_path.open("ab", buffering=0) as stdout_file,
+        stderr_path.open("ab", buffering=0) as stderr_file,
+        spawn_process(command, working_dir) as process,
+    ):
+        try:
+            pump_streams(
+                process,
+                stdout_file,
+                stderr_file,
+                invocation,
+                mirror_stdout,
+                on_stdout_line,
+            )
+        except BaseException:
+            abort_process_group(process)
+            raise
+        exit_status = process.wait()
+        empty_process_group(process.pid)
+        return exit_status
+
+
 def validate_topic_slug(topic: str) -> None:
     if TOPIC_SLUG_PATTERN.fullmatch(topic) is None:
         raise RunnerError(
@@ -278,6 +610,7 @@ def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
 
 
 def main(arguments: list[str] | None = None) -> int:
+    live_output = LiveOutput(sys.stdout.buffer, sys.stderr.buffer)
     parsed_arguments = parse_arguments(arguments)
     try:
         if parsed_arguments.command == "prepare":
@@ -285,10 +618,10 @@ def main(arguments: list[str] | None = None) -> int:
                 parsed_arguments.topic,
                 parsed_arguments.abandon_incomplete_cycle,
             )
-            print(cycle_dir)
+            live_output.write_stdout(f"{cycle_dir}\n".encode())
         return 0
     except RunnerError as error:
-        print(str(error), file=sys.stderr)
+        live_output.report(str(error))
         return 1
 
 
