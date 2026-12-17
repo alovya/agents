@@ -6,9 +6,11 @@ import signal
 import subprocess
 import sys
 import threading
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Callable
+from typing import BinaryIO, Callable, Iterator, Literal
 
 import pytest
 
@@ -174,6 +176,186 @@ def spawn_recorder(monkeypatch: pytest.MonkeyPatch) -> SpawnRecorder:
     return SpawnRecorder(monkeypatch)
 
 
+@dataclass(frozen=True)
+class AgentOutcome:
+    """One arranged external invocation, consumed in order by every spawn (including agent create-chat)."""
+
+    writes: tuple[tuple[Path, str], ...] = ()
+    stdout: bytes | None = None
+    completion: Literal["succeeded", "failed", "absent"] = "succeeded"
+    exit_status: Literal[0, 1] = 0
+    creates_pi_session: bool = True
+    codex_thread_id: str = "codex-thread-1"
+    reports_working_dir: Path | None = None
+    hold_open_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class AgentRequest:
+    command: list[str]
+    working_dir: Path
+    handoff: dict | None
+
+
+class ExternalAgents:
+    """Replaces only spawn_process, replaying native records through cat or a live xargs group."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, root_dir: Path) -> None:
+        self.requests: list[AgentRequest] = []
+        self.children: list[subprocess.Popen[bytes]] = []
+        self._root_dir = root_dir
+        self._outcomes: list[AgentOutcome] = []
+        self._real_spawn_process = runner.spawn_process
+        monkeypatch.setattr(runner, "spawn_process", self._spawn_process)
+
+    def queue(self, *outcomes: AgentOutcome) -> None:
+        self._outcomes.extend(outcomes)
+
+    def turns(self) -> list[str]:
+        return [
+            request.handoff["turn"]
+            for request in self.requests
+            if request.handoff is not None
+        ]
+
+    def _spawn_process(
+        self, command: list[str], working_dir: Path
+    ) -> subprocess.Popen[bytes]:
+        outcome = self._outcomes.pop(0)
+        self.requests.append(
+            AgentRequest(command, working_dir, self._find_handoff(command))
+        )
+        for file_path, content in outcome.writes:
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_text(content)
+        self._create_pi_session_file(command, working_dir, outcome)
+        replay_path = self._write_replay(command, working_dir, outcome)
+        process = self._real_spawn_process(
+            self._build_replay_command(outcome, replay_path), working_dir
+        )
+        self.children.append(process)
+        return process
+
+    def _find_handoff(self, command: list[str]) -> dict | None:
+        prompt = command[-1]
+        for handoff_path in self._root_dir.rglob("*.handoff.json"):
+            if str(handoff_path) in prompt:
+                return json.loads(handoff_path.read_text())
+        return None
+
+    def _create_pi_session_file(
+        self, command: list[str], working_dir: Path, outcome: AgentOutcome
+    ) -> None:
+        if (
+            command[0] != "pi"
+            or "--session-id" not in command
+            or not outcome.creates_pi_session
+        ):
+            return
+        sessions_dir = Path(read_option_value(command, "--session-dir"))
+        session_id = read_option_value(command, "--session-id")
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        session_path = sessions_dir / f"2026-01-01T00-00-00_{session_id}.jsonl"
+        session_path.write_bytes(
+            native_records("pi", session_id, working_dir, outcome.completion)
+        )
+
+    def _write_replay(
+        self, command: list[str], working_dir: Path, outcome: AgentOutcome
+    ) -> Path:
+        if outcome.stdout is not None:
+            content = outcome.stdout
+        elif command[:2] == ["agent", "create-chat"]:
+            content = f"{uuid.uuid4()}\n".encode()
+        else:
+            content = native_records(
+                command[0],
+                self._launch_session_id(command, outcome),
+                outcome.reports_working_dir or working_dir,
+                outcome.completion,
+            )
+        replay_path = self._root_dir / f"replay-{len(self.requests):03d}.txt"
+        replay_path.write_bytes(content)
+        return replay_path
+
+    def _launch_session_id(self, command: list[str], outcome: AgentOutcome) -> str:
+        if command[0] == "pi":
+            if "--session" in command:
+                session_path = Path(read_option_value(command, "--session"))
+                header = json.loads(session_path.read_text().splitlines()[0])
+                return header["id"]
+            return read_option_value(command, "--session-id")
+        if command[0] in ("agent", "claude"):
+            option = "--resume" if "--resume" in command else "--session-id"
+            return read_option_value(command, option)
+        if "resume" in command:
+            return read_option_value(command, "resume")
+        return outcome.codex_thread_id
+
+    def _build_replay_command(
+        self, outcome: AgentOutcome, replay_path: Path
+    ) -> list[str]:
+        index = len(self.requests)
+        missing_path = self._root_dir / f"missing-{index:03d}.txt"
+        if outcome.hold_open_path is not None:
+            arguments_path = self._root_dir / f"hold-{index:03d}.txt"
+            arguments_path.write_text(f"{outcome.hold_open_path}\n")
+            command = ["xargs", "-d", "\n", "-a", str(arguments_path), "cat"]
+        else:
+            command = ["cat", str(replay_path)]
+        if outcome.exit_status == 1:
+            command.append(str(missing_path))
+        return command
+
+
+def native_records(
+    cli: runner.CliName,
+    session_id: str,
+    working_dir: Path,
+    completion: str,
+) -> bytes:
+    records: list[dict[str, object]] = []
+    if cli == "pi":
+        records.append({"type": "session", "id": session_id, "cwd": str(working_dir)})
+        if completion != "absent":
+            stop_reason = "stop" if completion == "succeeded" else "error"
+            records.append(
+                {
+                    "type": "message_end",
+                    "message": {"role": "assistant", "stopReason": stop_reason},
+                }
+            )
+    elif cli in ("agent", "claude"):
+        records.append(
+            {
+                "type": "system",
+                "subtype": "init",
+                "session_id": session_id,
+                "cwd": str(working_dir),
+            }
+        )
+        if completion != "absent":
+            succeeded = completion == "succeeded"
+            records.append(
+                {
+                    "type": "result",
+                    "subtype": "success" if succeeded else "error_during_execution",
+                    "is_error": not succeeded,
+                }
+            )
+    else:
+        records.append({"type": "thread.started", "thread_id": session_id})
+        if completion != "absent":
+            records.append(
+                {
+                    "type": "turn.completed"
+                    if completion == "succeeded"
+                    else "turn.failed"
+                }
+            )
+    return b"".join(json.dumps(record).encode() + b"\n" for record in records)
+
+
 def arrange_fifo_cat(tmp_path: Path) -> tuple[list[str], Path]:
     fifo_path = tmp_path / "stream.fifo"
     os.mkfifo(fifo_path)
@@ -193,6 +375,10 @@ def snapshot_files(directory_path: Path) -> dict[str, bytes]:
         for file_path in directory_path.rglob("*")
         if file_path.is_file()
     }
+
+
+def read_option_value(command: list[str], option: str) -> str:
+    return command[command.index(option) + 1]
 
 
 @pytest.mark.parametrize("topic", ["Widget", "a--b", "../x", "a/b", "a b", ""])
@@ -1407,3 +1593,687 @@ def test_pi_rejects_permission_bypass() -> None:
 
     assert "--reviewer-bypass-permissions" in str(raised.value)
     assert "no native approval-bypass flag" in str(raised.value)
+
+
+@dataclass(frozen=True)
+class ActiveSession:
+    invocation: runner.Invocation
+    live_stdout: io.BytesIO
+    live_stderr: io.BytesIO
+
+
+@contextmanager
+def active_session() -> Iterator[ActiveSession]:
+    live_stdout = io.BytesIO()
+    live_stderr = io.BytesIO()
+    with runner.defer_cancellation() as cancellation:
+        yield ActiveSession(
+            build_invocation(live_stdout, live_stderr, cancellation),
+            live_stdout,
+            live_stderr,
+        )
+
+
+def arrange_session_topic(
+    topic_dir: Path,
+    working_dir: Path,
+    cli: runner.CliName,
+    *,
+    role_name: runner.RoleName = "implementor",
+    session_id: str | None = None,
+    model: str = "model-a",
+) -> runner.Topic:
+    role = runner.Role(cli=cli, model=model, session_id=session_id)
+    topic = runner.Topic(
+        topic="widget",
+        current_cycle=1,
+        next_turn="implement",
+        brief_cycle=1,
+        working_dir=working_dir,
+        reviewer=role if role_name == "reviewer" else None,
+        implementor=role if role_name == "implementor" else None,
+    )
+    runner.save_topic(topic_dir, topic)
+    return topic
+
+
+def allocate_session_attempt(
+    topic_dir: Path, turn: runner.TurnName = "implement"
+) -> runner.Attempt:
+    cycle_dir = topic_dir / "cycle-01"
+    cycle_dir.mkdir(exist_ok=True)
+    return runner.allocate_attempt(cycle_dir, turn)
+
+
+def run_role_session(
+    topic_dir: Path,
+    attempt: runner.Attempt,
+    invocation: runner.Invocation,
+    role_name: runner.RoleName = "implementor",
+    bypass_permissions: bool = False,
+) -> None:
+    runner.run_session(
+        topic_dir,
+        runner.load_topic(topic_dir),
+        role_name,
+        PROMPT,
+        attempt,
+        bypass_permissions,
+        invocation,
+    )
+
+
+def load_session_id(
+    topic_dir: Path, role_name: runner.RoleName = "implementor"
+) -> str | None:
+    return getattr(runner.load_topic(topic_dir), role_name).session_id
+
+
+def arrange_pi_session_file(
+    topic_dir: Path, working_dir: Path, session_id: str
+) -> Path:
+    sessions_dir = topic_dir / "pi-sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    session_path = sessions_dir / f"2026-01-01T00-00-00_{session_id}.jsonl"
+    session_path.write_bytes(native_records("pi", session_id, working_dir, "succeeded"))
+    return session_path
+
+
+def build_expected_resume_arguments(
+    cli: runner.CliName, session_id: str, topic_dir: Path
+) -> list[str]:
+    match cli:
+        case "agent" | "claude":
+            return ["--resume", session_id]
+        case "pi":
+            session_path = (
+                topic_dir / "pi-sessions" / f"2026-01-01T00-00-00_{session_id}.jsonl"
+            )
+            return ["--session", str(session_path)]
+        case "codex":
+            return ["resume", session_id]
+
+
+def arrange_first_launch(cli: runner.CliName, first_failure: str) -> list[AgentOutcome]:
+    if first_failure == "before_native_creation":
+        return [AgentOutcome(exit_status=1, stdout=b"", creates_pi_session=False)]
+    if cli == "agent":
+        return [AgentOutcome(), AgentOutcome(exit_status=1, stdout=b"")]
+    if cli == "pi":
+        return [AgentOutcome(completion="failed", exit_status=0)]
+    return [AgentOutcome(exit_status=1)]
+
+
+def arrange_retry(cli: runner.CliName, first_failure: str) -> list[AgentOutcome]:
+    if cli == "agent" and first_failure == "before_native_creation":
+        return [AgentOutcome(), AgentOutcome()]
+    if cli == "codex" and first_failure == "before_native_creation":
+        return [AgentOutcome(codex_thread_id="codex-thread-2")]
+    return [AgentOutcome()]
+
+
+def arrange_expected_retry(
+    cli: runner.CliName,
+    first_failure: str,
+    established_id: str | None,
+    first_command: list[str],
+    retry_command: list[str],
+    second_attempt: runner.Attempt,
+    topic_dir: Path,
+) -> tuple[int, list[str], str]:
+    """Predict the retry's request count, session arguments and saved ID."""
+    if first_failure == "after_native_creation":
+        return (
+            1,
+            build_expected_resume_arguments(cli, established_id, topic_dir),
+            established_id,
+        )
+    match cli:
+        case "agent":
+            created_id = second_attempt.chat_stdout_path.read_text().strip()
+            return 2, ["--resume", created_id], created_id
+        case "pi" | "claude":
+            reserved_id = read_option_value(retry_command, "--session-id")
+            assert reserved_id != read_option_value(first_command, "--session-id")
+            return 1, ["--session-id", reserved_id], reserved_id
+        case "codex":
+            return 1, ["--add-dir", str(topic_dir)], "codex-thread-2"
+
+
+@pytest.mark.parametrize("cli", ["agent", "pi", "codex", "claude"])
+@pytest.mark.parametrize(
+    "first_failure", ["before_native_creation", "after_native_creation"]
+)
+def test_failed_first_launch_keeps_only_a_resumable_session(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    cli: runner.CliName,
+    first_failure: str,
+) -> None:
+    """Retry either starts afresh or resumes the exact natively evidenced session.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay arranged native records
+       through the real cat, so the real stream pump and group cleanup stay in test)
+    -> run_session (real: behaviour under test)
+    -> select_native_session (real: create-chat, reservation or resume)
+    -> run_process (real) -> spawn_process (substituted) -> cat (real)
+    -> record_session_evidence (real) -> save_topic (real)
+    -> confirm_native_success (real: exit status, identity and completion)
+    -> run_session again for the retry.
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    arrange_session_topic(topic_dir, working_dir, cli)
+    first_attempt = allocate_session_attempt(topic_dir)
+    agents.queue(*arrange_first_launch(cli, first_failure))
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError):
+            run_role_session(topic_dir, first_attempt, session.invocation)
+
+    first_request_count = len(agents.requests)
+    established_id = load_session_id(topic_dir)
+    assert (established_id is None) == (first_failure == "before_native_creation")
+
+    agents.queue(*arrange_retry(cli, first_failure))
+    second_attempt = allocate_session_attempt(topic_dir)
+    with active_session() as session:
+        run_role_session(topic_dir, second_attempt, session.invocation)
+
+    retry_requests = agents.requests[first_request_count:]
+    retry_command = retry_requests[-1].command
+    expected_request_count, expected_retry_arguments, expected_session_id = (
+        arrange_expected_retry(
+            cli,
+            first_failure,
+            established_id,
+            agents.requests[0].command,
+            retry_command,
+            second_attempt,
+            topic_dir,
+        )
+    )
+    assert len(retry_requests) == expected_request_count
+    assert retry_command[-3:-1] == expected_retry_arguments
+    assert load_session_id(topic_dir) == expected_session_id
+
+
+def arrange_lost_session(
+    cli: runner.CliName,
+    loss: str,
+    topic_dir: Path,
+    working_dir: Path,
+    established_id: str,
+) -> list[AgentOutcome]:
+    if cli == "pi" and loss == "resume_fails":
+        return []
+    if cli == "pi":
+        arrange_pi_session_file(topic_dir, working_dir, established_id)
+    if loss == "resume_fails":
+        return [AgentOutcome(exit_status=1, stdout=b"")]
+    other_dir = topic_dir / "other work"
+    other_dir.mkdir()
+    return [
+        AgentOutcome(
+            stdout=native_records(cli, "other-session", other_dir, "succeeded")
+        )
+    ]
+
+
+@pytest.mark.parametrize("cli", ["agent", "pi", "codex", "claude"])
+@pytest.mark.parametrize("loss", ["resume_fails", "other_identity"])
+def test_lost_established_session_is_reported_and_never_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    cli: runner.CliName,
+    loss: str,
+) -> None:
+    """Keep a persisted session ID when its native session cannot be resumed.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay arranged native records
+       through the real cat, so the real stream pump and group cleanup stay in test)
+    -> run_session (real: behaviour under test)
+    -> select_native_session (real: Pi file lookup or native resume)
+    -> run_process (real) -> spawn_process (substituted) -> cat (real).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    established_id = f"{cli}-established"
+    arrange_session_topic(topic_dir, working_dir, cli, session_id=established_id)
+    outcomes = arrange_lost_session(cli, loss, topic_dir, working_dir, established_id)
+    agents.queue(*outcomes)
+    attempt = allocate_session_attempt(topic_dir)
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            run_role_session(topic_dir, attempt, session.invocation)
+
+    message = str(raised.value)
+    assert established_id in message
+    assert "implementor" in message
+    assert cli in message
+    assert load_session_id(topic_dir) == established_id
+    assert len(agents.requests) == len(outcomes)
+    for child in agents.children:
+        with pytest.raises(ProcessLookupError):
+            os.killpg(child.pid, 0)
+
+
+def test_replaced_pi_session_is_terminated_before_its_reply(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Stop a Pi resume on its first record when Pi began another session.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a FIFO through the real
+       xargs and cat, so the launch stays live until the runner stops it)
+    -> run_session (real: behaviour under test)
+    -> find_pi_session_path (real: the established file exists)
+    -> run_process (real) -> stream observer (real: rejects the replacement header)
+    -> abort_process_group (real: terminate the live group before the reply).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    arrange_session_topic(topic_dir, working_dir, "pi", session_id="pi-established")
+    arrange_pi_session_file(topic_dir, working_dir, "pi-established")
+    fifo_path = tmp_path / "pi-stream.fifo"
+    os.mkfifo(fifo_path)
+    agents.queue(AgentOutcome(hold_open_path=fifo_path))
+    runner_finished = threading.Event()
+
+    def write_replacement_and_hold() -> None:
+        with fifo_path.open("wb") as fifo_file:
+            fifo_file.write(
+                native_records("pi", "pi-replacement", working_dir, "succeeded")
+            )
+            fifo_file.flush()
+            assert runner_finished.wait(timeout=10)
+
+    writer = BackgroundThread(write_replacement_and_hold)
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            run_role_session(
+                topic_dir, allocate_session_attempt(topic_dir), session.invocation
+            )
+    runner_finished.set()
+    writer.join()
+
+    assert "pi-established" in str(raised.value)
+    assert load_session_id(topic_dir) == "pi-established"
+    with pytest.raises(ProcessLookupError):
+        os.killpg(agents.children[-1].pid, 0)
+
+
+def test_cancelled_pi_start_saves_its_session_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Save a started Pi session even when the turn is cancelled mid-launch.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: write the Pi session file and
+       hold a live xargs and cat group open on a FIFO until the runner stops it)
+    -> run_session (real: behaviour under test)
+    -> run_process (real) -> stream pump (real: honours the recorded SIGTERM)
+    -> abort_process_group (real: empty the live group)
+    -> record_session_evidence (real: finds the Pi session file and saves its ID).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    arrange_session_topic(topic_dir, working_dir, "pi")
+    fifo_path = tmp_path / "pi-stream.fifo"
+    os.mkfifo(fifo_path)
+    agents.queue(AgentOutcome(hold_open_path=fifo_path))
+    runner_finished = threading.Event()
+
+    def cancel_while_held_open() -> None:
+        with fifo_path.open("wb"):
+            os.kill(os.getpid(), signal.SIGTERM)
+            assert runner_finished.wait(timeout=10)
+
+    canceller = BackgroundThread(cancel_while_held_open)
+    with active_session() as session:
+        with pytest.raises(runner.Cancelled):
+            run_role_session(
+                topic_dir, allocate_session_attempt(topic_dir), session.invocation
+            )
+    runner_finished.set()
+    canceller.join()
+
+    reserved_id = read_option_value(agents.requests[0].command, "--session-id")
+    assert load_session_id(topic_dir) == reserved_id
+    with pytest.raises(ProcessLookupError):
+        os.killpg(agents.children[-1].pid, 0)
+
+
+@pytest.mark.parametrize("cli", ["agent", "pi", "codex", "claude"])
+@pytest.mark.parametrize("completion", ["failed", "absent"])
+def test_zero_exit_without_native_success_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    cli: runner.CliName,
+    completion: str,
+) -> None:
+    """Never confirm a turn from exit status alone.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay arranged native records
+       through the real cat, so the real stream pump and group cleanup stay in test)
+    -> run_session (real: behaviour under test)
+    -> run_process (real) -> spawn_process (substituted) -> cat (real)
+    -> NativeStream (real: identity and completion) -> confirm_native_success (real).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    established_id = f"{cli}-established"
+    if cli == "pi":
+        arrange_pi_session_file(topic_dir, working_dir, established_id)
+    arrange_session_topic(topic_dir, working_dir, cli, session_id=established_id)
+    agents.queue(AgentOutcome(completion=completion, exit_status=0))
+    attempt = allocate_session_attempt(topic_dir)
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            run_role_session(topic_dir, attempt, session.invocation)
+
+    message = str(raised.value)
+    assert established_id in message
+    assert "exit status 0" in message
+    assert str(attempt.stderr_path) in message
+    assert load_session_id(topic_dir) == established_id
+
+
+@pytest.mark.parametrize(
+    "chat_stdout", [None, b"", b"not-a-uuid\n", b"<uuid>\n<uuid>\n"]
+)
+def test_unusable_create_chat_output_names_the_helper_files(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    chat_stdout: bytes | None,
+) -> None:
+    """Refuse an agent session without one canonical create-chat UUID.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay arranged create-chat
+       output through the real cat, so the real stream pump stays in test)
+    -> run_session (real: behaviour under test)
+    -> create_agent_chat (real) -> run_process (real) -> spawn_process (substituted)
+    -> read_created_chat_id (real: validate the retained chat stdout).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    arrange_session_topic(topic_dir, working_dir, "agent", role_name="reviewer")
+    if chat_stdout is None:
+        outcome = AgentOutcome(exit_status=1, stdout=b"")
+    elif chat_stdout == b"<uuid>\n<uuid>\n":
+        outcome = AgentOutcome(stdout=f"{uuid.uuid4()}\n{uuid.uuid4()}\n".encode())
+    else:
+        outcome = AgentOutcome(stdout=chat_stdout)
+    agents.queue(outcome)
+    attempt = allocate_session_attempt(topic_dir)
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            run_role_session(
+                topic_dir, attempt, session.invocation, role_name="reviewer"
+            )
+
+    message = str(raised.value)
+    assert str(attempt.chat_stdout_path) in message
+    assert str(attempt.chat_stderr_path) in message
+    assert str(attempt.transcript_path) not in message
+    assert len(agents.requests) == 1
+    assert load_session_id(topic_dir, "reviewer") is None
+
+
+def test_roles_keep_separate_sessions_across_reload(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Persist each role's own session ID and model independently.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay arranged native records
+       through the real cat, so the real stream pump stays in test)
+    -> run_session for the reviewer and then the implementor (real: behaviour under test).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    topic = runner.Topic(
+        topic="widget",
+        current_cycle=1,
+        next_turn="implement",
+        brief_cycle=1,
+        working_dir=working_dir,
+        reviewer=runner.Role(cli="claude", model="review-model"),
+        implementor=runner.Role(cli="codex", model="implement-model"),
+    )
+    runner.save_topic(topic_dir, topic)
+    agents.queue(AgentOutcome(), AgentOutcome(codex_thread_id="codex-thread-7"))
+
+    with active_session() as session:
+        run_role_session(
+            topic_dir,
+            allocate_session_attempt(topic_dir, "plan"),
+            session.invocation,
+            role_name="reviewer",
+        )
+    with active_session() as session:
+        run_role_session(
+            topic_dir, allocate_session_attempt(topic_dir), session.invocation
+        )
+
+    assert load_session_id(topic_dir, "reviewer") == read_option_value(
+        agents.requests[0].command, "--session-id"
+    )
+    assert load_session_id(topic_dir) == "codex-thread-7"
+    assert "review-model" in agents.requests[0].command
+    assert "implement-model" in agents.requests[1].command
+
+
+def test_bypass_applies_only_to_the_call_it_was_passed_to(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Build each launch from the bypass flag of that invocation alone.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay arranged native records
+       through the real cat, so the real stream pump stays in test)
+    -> run_session with bypass, then without (real: behaviour under test)
+    -> build_turn_command (real: launch permissions).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    arrange_session_topic(
+        topic_dir, working_dir, "claude", session_id="claude-established"
+    )
+    agents.queue(AgentOutcome(), AgentOutcome())
+
+    with active_session() as session:
+        run_role_session(
+            topic_dir,
+            allocate_session_attempt(topic_dir),
+            session.invocation,
+            bypass_permissions=True,
+        )
+    with active_session() as session:
+        run_role_session(
+            topic_dir, allocate_session_attempt(topic_dir), session.invocation
+        )
+
+    assert "--permission-mode" in agents.requests[0].command
+    assert "bypassPermissions" in agents.requests[0].command
+    assert "--permission-mode" not in agents.requests[1].command
+    assert "bypassPermissions" not in agents.requests[1].command
+
+
+def test_pi_bypass_fails_before_spawning(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Refuse Pi bypass support before any external program starts.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> run_session (real: behaviour under test)
+    -> check_bypass_supported (real).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    arrange_session_topic(topic_dir, working_dir, "pi")
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            run_role_session(
+                topic_dir,
+                allocate_session_attempt(topic_dir),
+                session.invocation,
+                bypass_permissions=True,
+            )
+
+    assert "no native approval-bypass flag" in str(raised.value)
+    assert agents.requests == []
+
+
+def test_create_chat_id_is_retained_but_not_mirrored(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Keep create-chat stdout in its helper file without writing it live.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a create-chat UUID and
+       then a silent failed turn through the real cat)
+    -> run_session (real: behaviour under test)
+    -> create_agent_chat (real) -> run_process with mirror_stdout False (real)
+    -> run_process for the turn (real).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    arrange_session_topic(topic_dir, working_dir, "agent")
+    agents.queue(AgentOutcome(), AgentOutcome(exit_status=1, stdout=b""))
+    attempt = allocate_session_attempt(topic_dir)
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError):
+            run_role_session(topic_dir, attempt, session.invocation)
+        live_stdout = session.live_stdout.getvalue()
+
+    session_id = load_session_id(topic_dir)
+    assert session_id is not None
+    assert str(uuid.UUID(session_id)) == session_id
+    assert attempt.chat_stdout_path.read_text().strip() == session_id
+    assert live_stdout == b""
+
+
+def test_codex_start_adopts_the_observed_thread_id(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Adopt the thread ID reported by a starting Codex launch.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a starting Codex stream
+       through the real cat)
+    -> run_session (real: behaviour under test)
+    -> run_process (real) -> NativeStream (real) -> record_session_evidence (real).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    arrange_session_topic(topic_dir, working_dir, "codex")
+    agents.queue(AgentOutcome(codex_thread_id="codex-thread-9"))
+
+    with active_session() as session:
+        run_role_session(
+            topic_dir, allocate_session_attempt(topic_dir), session.invocation
+        )
+
+    assert load_session_id(topic_dir) == "codex-thread-9"
+    assert "resume" not in agents.requests[0].command
+
+
+def test_mismatched_identity_working_dir_fails_without_saving_a_session(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Reject a starting identity record whose working directory differs.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a starting Claude
+       identity record carrying another working directory through the real cat)
+    -> run_session (real: behaviour under test)
+    -> run_process (real) -> NativeStream (real) -> record_session_evidence (real:
+       no evidence) -> confirm_native_success (real: mismatched identity).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    arrange_session_topic(topic_dir, working_dir, "claude")
+    other_dir = topic_dir / "other work"
+    other_dir.mkdir()
+    agents.queue(AgentOutcome(reports_working_dir=other_dir))
+    manifest_path = topic_dir / "topic.json"
+    manifest_before = manifest_path.read_bytes()
+    attempt = allocate_session_attempt(topic_dir)
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            run_role_session(topic_dir, attempt, session.invocation)
+
+    reserved_id = read_option_value(agents.requests[0].command, "--session-id")
+    assert reserved_id in str(raised.value)
+    assert load_session_id(topic_dir) is None
+    assert manifest_path.read_bytes() == manifest_before
+
+
+def test_duplicate_pi_session_files_are_refused_before_spawning(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Refuse ambiguous Pi session evidence instead of choosing one file.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> run_session (real: behaviour under test)
+    -> find_pi_session_path (real: detect two matching session files).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    arrange_session_topic(topic_dir, working_dir, "pi", session_id="pi-established")
+    arrange_pi_session_file(topic_dir, working_dir, "pi-established")
+    duplicate_path = (
+        topic_dir / "pi-sessions" / "2026-01-02T00-00-00_pi-established.jsonl"
+    )
+    duplicate_path.write_bytes(
+        native_records("pi", "pi-established", working_dir, "succeeded")
+    )
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            run_role_session(
+                topic_dir,
+                allocate_session_attempt(topic_dir),
+                session.invocation,
+            )
+
+    assert "Found 2" in str(raised.value)
+    assert agents.requests == []
+    assert load_session_id(topic_dir) == "pi-established"

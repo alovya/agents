@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -22,6 +23,9 @@ Progress = Literal["plan", "implement", "review", "accepted", "rejected"]
 TurnName = Literal["plan", "implement", "review"]
 
 TOPIC_SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+CANONICAL_UUID_LINE_PATTERN = re.compile(
+    rb"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\n"
+)
 CYCLES_DIRECTORY_NAME = ".cycles"
 MANIFEST_FILENAME = "topic.json"
 LOCK_FILENAME = "lock"
@@ -686,6 +690,277 @@ def require_pi_session_path(role: Role, session: NativeSession) -> Path:
             f"Cannot resume {role.cli} without its established session file."
         )
     return session.pi_session_path
+
+
+def decode_json_object(line: bytes) -> dict[str, Any] | None:
+    try:
+        record = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def is_pi_session_header(
+    record: dict[str, Any] | None, session_id: str, working_dir: Path
+) -> bool:
+    return (
+        record is not None
+        and record.get("type") == "session"
+        and record.get("id") == session_id
+        and record.get("cwd") == str(working_dir)
+    )
+
+
+def find_pi_session_path(
+    topic_dir: Path, session_id: str, working_dir: Path
+) -> Path | None:
+    sessions_dir = derive_pi_sessions_dir(topic_dir)
+    if not sessions_dir.is_dir():
+        return None
+    matching_paths = []
+    for session_path in sorted(sessions_dir.iterdir()):
+        if not session_path.is_file():
+            continue
+        with session_path.open("rb") as session_file:
+            first_line = session_file.readline()
+        record = decode_json_object(first_line)
+        if is_pi_session_header(record, session_id, working_dir):
+            matching_paths.append(session_path)
+    if len(matching_paths) > 1:
+        raise RunnerError(
+            f"Found {len(matching_paths)} pi session files for {session_id} "
+            f"in {sessions_dir}."
+        )
+    return matching_paths[0] if matching_paths else None
+
+
+@dataclass
+class NativeStream:
+    """What a turn's stdout reported, from lines that decode as strict UTF-8 JSON
+    objects; other lines are ignored."""
+
+    first_record: dict[str, Any] | None = None
+    session_id: str | None = None
+    working_dir: Path | None = None
+    completion: Literal["succeeded", "failed"] | None = None
+
+    def observe_line(self, cli: CliName, line: bytes) -> None:
+        record = decode_json_object(line)
+        if record is None:
+            return
+        if self.first_record is None:
+            self.first_record = record
+        match (cli, record.get("type")):
+            case ("pi", "session"):
+                self._remember_identity(record.get("id"), record.get("cwd"))
+            case ("agent" | "claude", "system") if record.get("subtype") == "init":
+                self._remember_identity(record.get("session_id"), record.get("cwd"))
+            case ("codex", "thread.started"):
+                self._remember_identity(record.get("thread_id"), None)
+            case ("pi", "message_end") if record["message"].get("role") == "assistant":
+                self._remember_completion(record["message"].get("stopReason") == "stop")
+            case ("agent" | "claude", "result"):
+                self._remember_completion(
+                    record.get("subtype") == "success"
+                    and record.get("is_error") is False
+                )
+            case ("codex", "turn.completed" | "turn.failed"):
+                self._remember_completion(record["type"] == "turn.completed")
+
+    def _remember_identity(self, session_id: Any, working_dir: Any) -> None:
+        if isinstance(session_id, str):
+            self.session_id = session_id
+        if isinstance(working_dir, str):
+            self.working_dir = Path(working_dir)
+
+    def _remember_completion(self, succeeded: bool) -> None:
+        self.completion = "succeeded" if succeeded else "failed"
+
+
+def save_role_session(
+    topic_dir: Path, topic: Topic, role: Role, session_id: str
+) -> None:
+    role.session_id = session_id
+    save_topic(topic_dir, topic)
+
+
+def read_created_chat_id(chat_stdout_path: Path) -> str | None:
+    match = CANONICAL_UUID_LINE_PATTERN.fullmatch(chat_stdout_path.read_bytes())
+    return match[1].decode() if match else None
+
+
+def create_agent_chat(
+    working_dir: Path, attempt: Attempt, invocation: Invocation
+) -> str:
+    exit_status = run_process(
+        build_create_chat_command(),
+        working_dir,
+        attempt.chat_stdout_path,
+        attempt.chat_stderr_path,
+        invocation,
+        mirror_stdout=False,
+    )
+    session_id = read_created_chat_id(attempt.chat_stdout_path)
+    if exit_status != 0 or session_id is None:
+        raise RunnerError(
+            f"agent create-chat exited {exit_status} without one canonical session "
+            f"ID; see {attempt.chat_stdout_path} and {attempt.chat_stderr_path}."
+        )
+    return session_id
+
+
+def resume_native_session(
+    topic_dir: Path, role_name: RoleName, role: Role, working_dir: Path
+) -> NativeSession:
+    if role.cli != "pi":
+        return NativeSession(session_id=role.session_id, established=True)
+    pi_session_path = find_pi_session_path(topic_dir, role.session_id, working_dir)
+    if pi_session_path is None:
+        raise RunnerError(
+            f"Cannot resume the {role_name} {role.cli} session {role.session_id}: "
+            f"no session file in {derive_pi_sessions_dir(topic_dir)}."
+        )
+    return NativeSession(
+        session_id=role.session_id, established=True, pi_session_path=pi_session_path
+    )
+
+
+def select_native_session(
+    topic_dir: Path,
+    topic: Topic,
+    role_name: RoleName,
+    role: Role,
+    working_dir: Path,
+    attempt: Attempt,
+    invocation: Invocation,
+) -> NativeSession:
+    if role.session_id is not None:
+        return resume_native_session(topic_dir, role_name, role, working_dir)
+    match role.cli:
+        case "agent":
+            session_id = create_agent_chat(working_dir, attempt, invocation)
+            save_role_session(topic_dir, topic, role, session_id)
+            return NativeSession(session_id=session_id, established=True)
+        case "pi" | "claude":
+            return NativeSession(session_id=str(uuid.uuid4()), established=False)
+        case "codex":
+            return NativeSession(session_id=None, established=False)
+
+
+def build_stream_observer(
+    role_name: RoleName,
+    role: Role,
+    working_dir: Path,
+    native_session: NativeSession,
+    stream: NativeStream,
+) -> Callable[[bytes], None]:
+    def observe_line(line: bytes) -> None:
+        stream.observe_line(role.cli, line)
+        if role.cli != "pi" or not native_session.established:
+            return
+        if stream.first_record is None:
+            return
+        session_id = require_session_id(role, native_session)
+        if is_pi_session_header(stream.first_record, session_id, working_dir):
+            return
+        raise RunnerError(
+            f"The {role_name} pi session {session_id} was replaced: its stream "
+            f"began with {stream.first_record!r}."
+        )
+
+    return observe_line
+
+
+def reports_identity(stream: NativeStream, session_id: str, working_dir: Path) -> bool:
+    return stream.session_id == session_id and (
+        stream.working_dir is None or stream.working_dir == working_dir
+    )
+
+
+def record_session_evidence(
+    topic_dir: Path,
+    topic: Topic,
+    role: Role,
+    working_dir: Path,
+    native_session: NativeSession,
+    stream: NativeStream,
+) -> None:
+    if native_session.established:
+        return
+    session_id = native_session.session_id or stream.session_id
+    if session_id is None:
+        return
+    if role.cli == "pi":
+        started = find_pi_session_path(topic_dir, session_id, working_dir) is not None
+    else:
+        started = reports_identity(stream, session_id, working_dir)
+    if started:
+        save_role_session(topic_dir, topic, role, session_id)
+
+
+def confirm_native_success(
+    role_name: RoleName,
+    role: Role,
+    working_dir: Path,
+    native_session: NativeSession,
+    stream: NativeStream,
+    exit_status: int,
+    attempt: Attempt,
+) -> None:
+    expected_session_id = native_session.session_id or stream.session_id
+    if (
+        exit_status == 0
+        and stream.completion == "succeeded"
+        and expected_session_id is not None
+        and reports_identity(stream, expected_session_id, working_dir)
+    ):
+        return
+    raise RunnerError(
+        f"The {role_name} {role.cli} session "
+        f"{expected_session_id or '<unestablished>'} did not succeed: "
+        f"exit status {exit_status}, "
+        f"completion {stream.completion or 'missing'}, "
+        f"identity {stream.session_id or 'missing'}; see {attempt.stderr_path}."
+    )
+
+
+def run_session(
+    topic_dir: Path,
+    topic: Topic,
+    role_name: RoleName,
+    prompt: str,
+    attempt: Attempt,
+    bypass_permissions: bool,
+    invocation: Invocation,
+) -> None:
+    role = topic.reviewer if role_name == "reviewer" else topic.implementor
+    check_bypass_supported(role_name, role, bypass_permissions)
+    working_dir = topic.working_dir
+    stream = NativeStream()
+    native_session = select_native_session(
+        topic_dir, topic, role_name, role, working_dir, attempt, invocation
+    )
+    try:
+        command = build_turn_command(
+            role, working_dir, topic_dir, prompt, native_session, bypass_permissions
+        )
+        exit_status = run_process(
+            command,
+            working_dir,
+            attempt.transcript_path,
+            attempt.stderr_path,
+            invocation,
+            on_stdout_line=build_stream_observer(
+                role_name, role, working_dir, native_session, stream
+            ),
+        )
+    finally:
+        record_session_evidence(
+            topic_dir, topic, role, working_dir, native_session, stream
+        )
+    confirm_native_success(
+        role_name, role, working_dir, native_session, stream, exit_status, attempt
+    )
 
 
 def validate_topic_slug(topic: str) -> None:
