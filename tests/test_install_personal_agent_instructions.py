@@ -110,3 +110,48 @@ def test_main_links_skills_and_instructions_into_the_configured_home(
             f"would link {agent_home_dir / instructions_filename} -> {agents_repo_dir / 'AGENTS.md'}"
             in completed_process.stdout
         )
+
+
+def test_main_links_visible_nested_skill_directories_and_skips_hidden_ones(
+    tmp_path: Path,
+) -> None:
+    """Link a whole visible skill directory and leave hidden skills undiscovered."""
+    agents_repo_dir = tmp_path / "agents repo"
+    visible_skill_dir = agents_repo_dir / "groups" / "demo"
+    visible_skill_dir.mkdir(parents=True)
+    (visible_skill_dir / "SKILL.md").write_text(
+        "---\nname: demo\n---\n", encoding="utf-8"
+    )
+    (visible_skill_dir / "companion.py").write_text("companion\n", encoding="utf-8")
+    hidden_skill_dir = agents_repo_dir / ".runtime" / "hidden"
+    hidden_skill_dir.mkdir(parents=True)
+    (hidden_skill_dir / "SKILL.md").write_text(
+        "---\nname: hidden\n---\n", encoding="utf-8"
+    )
+    agent_home_dir = tmp_path / "agent home"
+    agent_home_dir.mkdir()
+
+    completed_process = subprocess.run(
+        [
+            sys.executable,
+            "install_personal_agent_instructions.py",
+            "--cursor-only",
+            "--cursor-home",
+            str(agent_home_dir),
+            "--agents-repo-dir",
+            str(agents_repo_dir),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+
+    linked_dir = agent_home_dir / "skills" / "demo"
+    assert completed_process.returncode == 0
+    assert linked_dir.is_symlink()
+    assert linked_dir.resolve() == visible_skill_dir
+    assert (linked_dir / "companion.py").read_text(encoding="utf-8") == "companion\n"
+    assert not (agent_home_dir / "skills" / "hidden").exists()

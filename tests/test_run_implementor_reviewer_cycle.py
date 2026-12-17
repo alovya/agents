@@ -36,12 +36,12 @@ def root_dir(tmp_path: Path) -> Path:
 
 
 def invoke(
+    runner_path: Path,
     environment: dict[str, str],
-    topic: str,
     *arguments: str,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(RUNNER_PATH), "prepare", "--topic", topic, *arguments],
+        [sys.executable, str(runner_path), *arguments],
         env=environment,
         capture_output=True,
         text=True,
@@ -55,7 +55,7 @@ def invoke_prepare(root_dir: Path) -> Callable[..., subprocess.CompletedProcess[
     def prepare(topic: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         environment["AGENTS_REPO_ROOT"] = str(root_dir)
-        return invoke(environment, topic, *arguments)
+        return invoke(RUNNER_PATH, environment, "prepare", "--topic", topic, *arguments)
 
     return prepare
 
@@ -384,6 +384,13 @@ def read_option_value(command: list[str], option: str) -> str:
     return command[command.index(option) + 1]
 
 
+def front_matter_name(skill_path: Path) -> str:
+    lines = skill_path.read_text(encoding="utf-8").splitlines()
+    end_index = lines.index("---", 1)
+    fields = dict(line.split(": ", 1) for line in lines[1:end_index])
+    return fields["name"]
+
+
 @pytest.mark.parametrize("topic", ["Widget", "a--b", "../x", "a/b", "a b", ""])
 def test_prepare_rejects_invalid_topics_without_allocation(
     invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
@@ -406,7 +413,7 @@ def test_prepare_requires_a_non_empty_agents_repo_root(
     else:
         environment["AGENTS_REPO_ROOT"] = environment_value
 
-    result = invoke(environment, "widget")
+    result = invoke(RUNNER_PATH, environment, "prepare", "--topic", "widget")
 
     assert result.returncode == 1
     assert "AGENTS_REPO_ROOT" in result.stderr
@@ -4160,3 +4167,53 @@ def test_run_and_prepare_refuse_while_the_topic_lock_is_held(
 
     assert accepted_status == 0
     assert agents.turns() == ["plan", "implement", "review"]
+
+
+def test_installed_skill_link_runs_its_companion(root_dir: Path) -> None:
+    """Install the real skill link and drive its companion through the linked path."""
+    repository_root_dir = Path(__file__).resolve().parents[1]
+    cursor_home_dir = root_dir / "cursor-home"
+    cursor_home_dir.mkdir()
+
+    installation = subprocess.run(
+        [
+            sys.executable,
+            "install_personal_agent_instructions.py",
+            "--cursor-only",
+            "--cursor-home",
+            str(cursor_home_dir),
+            "--agents-repo-dir",
+            str(repository_root_dir),
+        ],
+        cwd=repository_root_dir,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+
+    linked_dir = cursor_home_dir / "skills" / "run-implementor-reviewer-cycle"
+    assert installation.returncode == 0
+    assert linked_dir.is_symlink()
+    assert linked_dir.resolve() == SKILL_DIR
+    assert (
+        front_matter_name(linked_dir / "SKILL.md") == "run-implementor-reviewer-cycle"
+    )
+
+    environment = os.environ.copy()
+    environment["AGENTS_REPO_ROOT"] = str(root_dir)
+    linked_runner_path = linked_dir / "run_implementor_reviewer_cycle.py"
+
+    prepare_help = invoke(linked_runner_path, environment, "prepare", "--help")
+    run_help = invoke(linked_runner_path, environment, "run", "--help")
+    prepared = invoke(
+        linked_runner_path, environment, "prepare", "--topic", "widget-fix"
+    )
+
+    assert prepare_help.returncode == 0
+    assert run_help.returncode == 0
+    assert prepared.returncode == 0
+    assert Path(prepared.stdout.strip()) == (
+        root_dir / ".cycles" / "widget-fix" / "cycle-01"
+    )

@@ -1,0 +1,123 @@
+---
+name: run-implementor-reviewer-cycle
+description: Run a task brief through a standalone reviewer-planned implementor and reviewer loop using the agent, pi, codex or claude CLIs. Use when the user asks for an implementor/reviewer cycle on a topic.
+---
+
+# Run an implementor and reviewer cycle
+
+Use this skill when the user asks to run a task through an implementor and reviewer cycle. The interactive chat supplies the task brief. A reviewer plans once per brief, an implementor works, and the reviewer accepts the work or sends actionable feedback straight back to the same implementor session. Each turn is a separate foreground process that exits; there is no polling, no human input between turns and no dependency on another skill.
+
+## Requirements
+
+- Set `AGENTS_REPO_ROOT` to the repository root that contains this skill. If it is unset or empty, stop and ask the user to set it; never guess.
+- Run the companion directly; never hand the workflow to another skill.
+- Use Python 3.10 or newer.
+
+## First use
+
+A topic is configured on its first `run`. Supply both explicit CLI and model pairs from the user's instructions or established preferences; ask the user when either is unknown. Each `--*-cli` value must be one of `agent`, `pi`, `codex` or `claude`. The `agent` and `codex` in the example are sample choices to replace with the user's, not defaults. Afterwards the pairs are pinned and later runs must omit them.
+
+Set `working_dir`, `reviewer_model` and `implementor_model` to concrete values, then run:
+
+```bash
+runner_path="$AGENTS_REPO_ROOT/skills/run-implementor-reviewer-cycle/run_implementor_reviewer_cycle.py"
+cycle_dir=$(python3 "$runner_path" prepare --topic widget-fix) || exit 1
+# Write objectives, context, constraints and acceptance criteria to "$cycle_dir/REVIEWER_PROMPT.md", then:
+python3 "$runner_path" run --topic widget-fix --working-dir "$working_dir" \
+  --reviewer-cli agent --reviewer-model "$reviewer_model" \
+  --implementor-cli codex --implementor-model "$implementor_model"
+```
+
+A first-use refusal ends with `; configuration not pinned`. That includes a missing or invalid option, a missing or blank brief and a Pi bypass request. Fix the cause and rerun the full first-use command above; nothing was pinned or launched.
+
+## Situations after the first use
+
+Set `runner_path` as in the first-use block if this is a new shell.
+
+### Recover a configured topic
+
+Run this after a failure, cancellation, rejection or exhausted budget:
+
+```bash
+python3 "$runner_path" run --topic widget-fix
+```
+
+Use another budget:
+
+```bash
+python3 "$runner_path" run --topic widget-fix --max-cycles 3
+```
+
+Never repeat configuration options. Once pinned, the runner refuses them with a message that the topic is already pinned.
+
+### Prepare a new or changed brief
+
+```bash
+cycle_dir=$(python3 "$runner_path" prepare --topic widget-fix) || exit 1
+```
+
+Write the new brief to `"$cycle_dir/REVIEWER_PROMPT.md"`, then run:
+
+```bash
+python3 "$runner_path" run --topic widget-fix
+```
+
+Only to supersede unfinished work, prepare with:
+
+```bash
+python3 "$runner_path" prepare --topic widget-fix --abandon-incomplete-cycle
+```
+
+Then write the new brief and run.
+
+## How the workflow behaves
+
+- A topic is a lowercase hyphen-separated slug such as `widget-fix`. It owns `$AGENTS_REPO_ROOT/.cycles/<topic>/`.
+- Each cycle lives in `$AGENTS_REPO_ROOT/.cycles/<topic>/cycle-NN/`; numbering grows past 99.
+- A cycle directory holds the files its turns produced: `REVIEWER_PROMPT.md`, which the chat writes as the brief; `IMPLEMENTOR_PROMPT.md`, which the reviewer writes during the plan turn of the brief's cycle; `FEEDBACK.md` and `verdict.json`, which the reviewer writes during the review turn; per-attempt `<turn>-NN.jsonl`, `<turn>-NN.stderr.txt` and `<turn>-NN.handoff.json`; and, only when an `agent` role session is first created, `<turn>-NN.create-chat.stdout.txt` and `<turn>-NN.create-chat.stderr.txt`. Each turn's stderr header reads `widget-fix cycle 1: plan attempt 01 via agent`.
+- There is one native session per role. The reviewer keeps one session across planning and review; the implementor keeps one across implementation attempts.
+- The reviewer plans once per brief. Later reviews only send feedback; they do not re-plan unless a new brief is prepared.
+- A new brief supplements earlier briefs, and the newest takes precedence where they conflict. Restricted actions - commits, pushes, branch changes and pull-request operations - are authorised only by the newest brief.
+- Re-running `prepare` on a cycle with no started plan returns that unused prepared directory.
+- The runner refuses a topic while another runner holds its lock. Run one invocation at a time.
+- The default budget is five cycles per invocation. Use `--max-cycles` to choose another positive integer.
+- There is no automatic timeout.
+- Cancellation with SIGINT or SIGTERM ends every agent process before the topic is released.
+- Validation is fail-fast. A failed native reply fails the turn even when the CLI exits zero.
+- Unconfirmed turns are retried normally, not exactly once, in the same session once that session exists. A first launch that never created a session starts a fresh one on retry. An established session is never replaced.
+- Do not act in the chat between turns. Each invocation runs its turns and exits.
+- Stdout is the agent's verbatim JSONL. Stderr carries headers and diagnostics. A disconnected reader does not cancel the run.
+
+## Handback
+
+Exit status is authoritative; never infer acceptance from files. Exit 2 is an argument-parsing error from the command line itself; fix the command, because nothing was run.
+
+- Exit 0 means the reviewer accepted. Read and summarise the `FEEDBACK.md` named in the `accepted:` line.
+- If that line was not captured, for example because stderr was disconnected, the run was still accepted. Find the accepted cycle in `$AGENTS_REPO_ROOT/.cycles/<topic>/topic.json`: its `next_turn` is `accepted` and its `current_cycle` names the cycle whose `FEEDBACK.md` to read. Do not use the cycle that `prepare` printed, because a continuation may accept a later cycle.
+- Exit 1 whose final line starts with `accepted:` means the topic was already accepted earlier, so the runner refuses to run it again. Summarise the `FEEDBACK.md` that line names, and run `prepare` only if the user has a new brief.
+- Any other exit 1 reports the final stderr line. The table below maps how that line starts to what to rerun. Check the rows from top to bottom and use the first one that matches.
+
+| Final stderr line | Rerun |
+| --- | --- |
+| `budget of N cycles exhausted:` | `python3 "$runner_path" run --topic widget-fix` |
+| `cancelled by SIGINT` or `cancelled by SIGTERM` | the user may have cancelled on purpose; rerun `python3 "$runner_path" run --topic widget-fix` only if they want to resume |
+| ends with `; configuration not pinned` | fix the cause, then the full first-use command above |
+| `Topic 'widget-fix' already pinned …; rerun without configuration options.` | the same command without configuration options |
+| `Topic 'widget-fix' is already locked.` | another runner is active; tell the user and do not start a second one |
+| `No topic manifest at …; run prepare --topic 'widget-fix' first.` | run `prepare`, write the brief, then the full first-use command above |
+| `Cycle directory … contains started work; pass --abandon-incomplete-cycle …` from `prepare` | `python3 "$runner_path" run --topic widget-fix`, or `prepare --topic widget-fix --abandon-incomplete-cycle` only when the user wants to supersede that work |
+| `Cannot resume the <role> <cli> session <id>: …` or `The <role> pi session <id> was replaced: …` | the session is lost and stays lost, so every rerun reports the same thing; report it to the user and do not keep rerunning |
+| `Cannot bypass permissions for the <role>: pi has no native approval-bypass flag; …` | the same command without `--<role>-bypass-permissions` |
+| `Required input … is missing or blank.` or `Cycle directory … already exists; refusing to record cycle N.` | a rerun repeats the refusal; report it to the user and rerun only after the named file or directory is fixed |
+| anything else, such as `… did not succeed: exit status …, completion …, identity …; see <stderr path>`, `agent create-chat exited …`, `Transcript … is not valid JSONL` or `Verdict … is not valid JSON` | report it verbatim; `python3 "$runner_path" run --topic widget-fix` retries the unconfirmed turn |
+
+A `rejected:` line is never the final line: the runner starts the next cycle straight away. When the budget runs out, the final line is the budget line; summarise the `FEEDBACK.md` it names. Each invocation gets its own budget, five cycles by default; add `--max-cycles 3` (or another positive integer) to the rerun only when the user wants a different budget.
+
+## Roles, work and permissions
+
+- The role boundaries are instruction-only. Only the implementor edits files under the working directory; the reviewer never does. Both treat the topic directory's manifest, lock, logs, handoffs, inputs and earlier cycles as read-only.
+- Identify and preserve existing work.
+- Runtime agents must not commit, push, change branches or perform pull-request actions unless the newest brief authorises it. An authorisation in an earlier brief does not carry over to a newer one.
+- Permission bypass is per invocation and must be separately authorised by the user: `--reviewer-bypass-permissions` and `--implementor-bypass-permissions`.
+- `agent` bypass adds `--force`. Claude uses `bypassPermissions`. Pi has no native approval-bypass flag, so a Pi bypass is refused before launch. Codex normally runs with `workspace-write` sandboxing plus the topic directory; bypass disables both its sandboxing and its approvals.
+- The reviewer reads the implementor's transcripts as diagnostic evidence but cannot see hidden reasoning, so do not promise the user any insight into it. The reviewer coaches the implementor only where evidence supports it: observed mistakes, stated doubts and verification gaps.
