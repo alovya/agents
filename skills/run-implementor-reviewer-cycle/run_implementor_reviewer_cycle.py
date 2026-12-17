@@ -17,6 +17,7 @@ from types import FrameType
 from typing import Any, BinaryIO, Literal, get_args
 
 CliName = Literal["agent", "pi", "codex", "claude"]
+RoleName = Literal["reviewer", "implementor"]
 Progress = Literal["plan", "implement", "review", "accepted", "rejected"]
 TurnName = Literal["plan", "implement", "review"]
 
@@ -24,6 +25,7 @@ TOPIC_SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 CYCLES_DIRECTORY_NAME = ".cycles"
 MANIFEST_FILENAME = "topic.json"
 LOCK_FILENAME = "lock"
+PI_SESSIONS_DIRECTORY_NAME = "pi-sessions"
 STREAM_READ_SIZE = 65536
 ABORT_GRACE_SECONDS = 3.0
 PROCESS_GROUP_EMPTY_TIMEOUT_SECONDS = 5.0
@@ -72,6 +74,10 @@ def derive_manifest_path(topic_dir: Path) -> Path:
 
 def derive_lock_path(topic_dir: Path) -> Path:
     return topic_dir / LOCK_FILENAME
+
+
+def derive_pi_sessions_dir(topic_dir: Path) -> Path:
+    return topic_dir / PI_SESSIONS_DIRECTORY_NAME
 
 
 def serialise_role(role: Role | None) -> dict[str, object] | None:
@@ -569,6 +575,119 @@ def run_process(
         return exit_status
 
 
+@dataclass(frozen=True)
+class NativeSession:
+    session_id: str | None  # absent only when Codex starts: it reports its own ID
+    established: bool  # True: resume this exact session
+    pi_session_path: Path | None = None  # Pi resume only: the established session file
+
+
+def check_bypass_supported(
+    role_name: RoleName, role: Role, bypass_permissions: bool
+) -> None:
+    if bypass_permissions and role.cli == "pi":
+        raise RunnerError(
+            f"Cannot bypass permissions for the {role_name}: pi has no native "
+            f"approval-bypass flag; rerun without --{role_name}-bypass-permissions."
+        )
+
+
+def build_create_chat_command() -> list[str]:
+    return ["agent", "create-chat"]
+
+
+def build_turn_command(
+    role: Role,
+    working_dir: Path,
+    topic_dir: Path,
+    prompt: str,
+    session: NativeSession,
+    bypass_permissions: bool,
+) -> list[str]:
+    match role.cli:
+        case "agent":
+            options = build_agent_options(
+                role, working_dir, topic_dir, session, bypass_permissions
+            )
+        case "pi":
+            options = build_pi_options(role, topic_dir, session)
+        case "claude":
+            options = build_claude_options(role, topic_dir, session, bypass_permissions)
+        case "codex":
+            options = build_codex_options(
+                role, working_dir, topic_dir, session, bypass_permissions
+            )
+    return [*options, prompt]
+
+
+def build_agent_options(
+    role: Role,
+    working_dir: Path,
+    topic_dir: Path,
+    session: NativeSession,
+    bypass_permissions: bool,
+) -> list[str]:
+    options = ["agent", "-p", "--output-format", "stream-json", "--model", role.model]
+    options += ["--workspace", str(working_dir), "--add-dir", str(topic_dir)]
+    if bypass_permissions:
+        options.append("--force")
+    return [*options, "--resume", require_session_id(role, session)]
+
+
+def build_pi_options(role: Role, topic_dir: Path, session: NativeSession) -> list[str]:
+    """Pi resumes by exact session file so a vanished session cannot silently fork."""
+    options = ["pi", "-p", "--mode", "json", "--model", role.model]
+    options += ["--session-dir", str(derive_pi_sessions_dir(topic_dir))]
+    if session.established:
+        return [*options, "--session", str(require_pi_session_path(role, session))]
+    return [*options, "--session-id", require_session_id(role, session)]
+
+
+def build_claude_options(
+    role: Role, topic_dir: Path, session: NativeSession, bypass_permissions: bool
+) -> list[str]:
+    """Claude's --add-dir is variadic, so another option must always follow it."""
+    options = ["claude", "-p", "--output-format", "stream-json", "--verbose"]
+    options += ["--model", role.model, "--add-dir", str(topic_dir)]
+    if bypass_permissions:
+        options += ["--permission-mode", "bypassPermissions"]
+    session_option = "--resume" if session.established else "--session-id"
+    return [*options, session_option, require_session_id(role, session)]
+
+
+def build_codex_options(
+    role: Role,
+    working_dir: Path,
+    topic_dir: Path,
+    session: NativeSession,
+    bypass_permissions: bool,
+) -> list[str]:
+    """Codex rejects sandbox options after resume, so every option precedes it."""
+    options = ["codex", "exec", "--json", "--model", role.model]
+    options += ["--cd", str(working_dir)]
+    if bypass_permissions:
+        options.append("--dangerously-bypass-approvals-and-sandbox")
+    else:
+        options += ["--sandbox", "workspace-write", "--add-dir", str(topic_dir)]
+    if session.established:
+        options += ["resume", require_session_id(role, session)]
+    return options
+
+
+def require_session_id(role: Role, session: NativeSession) -> str:
+    if session.session_id is None:
+        raise RunnerError(f"Cannot build a {role.cli} launch without a session ID.")
+    return session.session_id
+
+
+def require_pi_session_path(role: Role, session: NativeSession) -> Path:
+    if session.pi_session_path is None:
+        raise RunnerError(
+            f"Cannot resume {role.cli} without its established session file."
+        )
+    return session.pi_session_path
+
+
 def validate_topic_slug(topic: str) -> None:
     if TOPIC_SLUG_PATTERN.fullmatch(topic) is None:
         raise RunnerError(
@@ -596,9 +715,7 @@ def run_prepare_command(topic: str, abandon_incomplete_cycle: bool) -> Path:
 
 
 def parse_arguments(arguments: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Prepare implementor/reviewer cycles."
-    )
+    parser = argparse.ArgumentParser(description="Prepare implementor/reviewer cycles.")
     commands = parser.add_subparsers(dest="command", required=True)
     prepare_parser = commands.add_parser(
         "prepare",

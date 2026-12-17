@@ -12,7 +12,9 @@ from typing import BinaryIO, Callable
 
 import pytest
 
-SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "run-implementor-reviewer-cycle"
+SKILL_DIR = (
+    Path(__file__).resolve().parents[1] / "skills" / "run-implementor-reviewer-cycle"
+)
 RUNNER_PATH = SKILL_DIR / "run_implementor_reviewer_cycle.py"
 sys.path.insert(0, str(SKILL_DIR))
 
@@ -68,6 +70,13 @@ def cycle_dir(tmp_path: Path) -> Path:
     cycle_dir = tmp_path / "cycle-01"
     cycle_dir.mkdir()
     return cycle_dir
+
+
+@pytest.fixture
+def topic_dir(tmp_path: Path) -> Path:
+    topic_dir = tmp_path / "topic directory"
+    topic_dir.mkdir()
+    return topic_dir
 
 
 @dataclass(frozen=True)
@@ -284,7 +293,9 @@ def test_prepare_protects_a_started_cycle_without_plan_attempts(
     topic_dir.mkdir(parents=True)
     working_dir = root_dir / "work tree"
     working_dir.mkdir()
-    reviewer = runner.Role(cli="claude", model="review-model", session_id="review-session")
+    reviewer = runner.Role(
+        cli="claude", model="review-model", session_id="review-session"
+    )
     implementor = runner.Role(
         cli="codex", model="implement-model", session_id="implement-session"
     )
@@ -582,7 +593,9 @@ def test_prepare_advances_from_both_terminal_states(
     topic_dir.mkdir(parents=True)
     working_dir = root_dir / "work tree"
     working_dir.mkdir()
-    reviewer = runner.Role(cli="claude", model="review-model", session_id="review-session")
+    reviewer = runner.Role(
+        cli="claude", model="review-model", session_id="review-session"
+    )
     implementor = runner.Role(
         cli="codex", model="implement-model", session_id="implement-session"
     )
@@ -622,7 +635,9 @@ def test_prepare_numbers_past_ninety_nine(
     topic_dir.mkdir(parents=True)
     runner.save_topic(
         topic_dir,
-        runner.Topic(topic="widget", current_cycle=99, next_turn="accepted", brief_cycle=99),
+        runner.Topic(
+            topic="widget", current_cycle=99, next_turn="accepted", brief_cycle=99
+        ),
     )
 
     result = invoke_prepare("widget")
@@ -667,7 +682,9 @@ def test_save_and_load_topic_round_trip_every_field(tmp_path: Path) -> None:
         feedback_cycle=2,
         implementation_attempt=7,
         working_dir=working_dir,
-        reviewer=runner.Role(cli="claude", model="review-model", session_id="review-session"),
+        reviewer=runner.Role(
+            cli="claude", model="review-model", session_id="review-session"
+        ),
         implementor=runner.Role(cli="codex", model="implement-model", session_id=None),
     )
 
@@ -788,9 +805,7 @@ def test_run_process_keeps_both_streams_flowing_under_pressure(
     big_path = tmp_path / "big.txt"
     big_content = b"streamed stdout line " * 8192
     big_path.write_bytes(big_content)
-    missing_paths = [
-        tmp_path / f"missing-{number:04d}.txt" for number in range(2000)
-    ]
+    missing_paths = [tmp_path / f"missing-{number:04d}.txt" for number in range(2000)]
     command = [
         "cat",
         str(big_path),
@@ -1031,11 +1046,7 @@ def test_abort_empties_the_process_group_and_keeps_captured_output(
         signal_number: signal.getsignal(signal_number)
         for signal_number in (signal.SIGINT, signal.SIGTERM)
     }
-    writer = (
-        BackgroundThread(write_and_hold)
-        if abort != "SIGTERM at launch"
-        else None
-    )
+    writer = BackgroundThread(write_and_hold) if abort != "SIGTERM at launch" else None
     observer = (
         BackgroundThread(signal_after_mirror)
         if abort in ("SIGTERM", "SIGINT")
@@ -1105,3 +1116,294 @@ def test_prepare_survives_disconnected_stdout_and_stderr(root_dir: Path) -> None
         next_turn="plan",
         brief_cycle=1,
     )
+
+
+SESSION_IDS: dict[runner.CliName, str] = {
+    "agent": "chat-1",
+    "pi": "pi-session-1",
+    "claude": "claude-session-1",
+    "codex": "codex-thread-1",
+}
+PROMPT = "Implement the widget fix, then report the verification results."
+
+
+def arrange_native_session(
+    cli: runner.CliName,
+    established: bool,
+    topic_dir: Path,
+) -> runner.NativeSession:
+    if cli == "codex" and not established:
+        return runner.NativeSession(session_id=None, established=False)
+    pi_session_path = None
+    if cli == "pi" and established:
+        pi_session_path = (
+            topic_dir / "pi-sessions" / f"2026-01-01T00-00-00_{SESSION_IDS[cli]}.jsonl"
+        )
+    return runner.NativeSession(
+        session_id=SESSION_IDS[cli],
+        established=established,
+        pi_session_path=pi_session_path,
+    )
+
+
+def arrange_role(cli: runner.CliName, session: runner.NativeSession) -> runner.Role:
+    return runner.Role(cli=cli, model="model-a", session_id=session.session_id)
+
+
+def expand_command(
+    expected_command: list[str],
+    working_dir: Path,
+    topic_dir: Path,
+    session: runner.NativeSession,
+) -> list[str]:
+    replacements = {
+        "{working_dir}": str(working_dir),
+        "{topic_dir}": str(topic_dir),
+        "{prompt}": PROMPT,
+    }
+    if session.session_id is not None:
+        replacements["{session_id}"] = session.session_id
+    if session.pi_session_path is not None:
+        replacements["{pi_session_path}"] = str(session.pi_session_path)
+    expanded_command = []
+    for argument in expected_command:
+        for placeholder, value in replacements.items():
+            argument = argument.replace(placeholder, value)
+        expanded_command.append(argument)
+    return expanded_command
+
+
+@pytest.mark.parametrize(
+    ("cli", "established", "expected_command"),
+    [
+        (
+            "agent",
+            True,
+            [
+                "agent",
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "model-a",
+                "--workspace",
+                "{working_dir}",
+                "--add-dir",
+                "{topic_dir}",
+                "--resume",
+                "chat-1",
+                "{prompt}",
+            ],
+        ),
+        (
+            "pi",
+            False,
+            [
+                "pi",
+                "-p",
+                "--mode",
+                "json",
+                "--model",
+                "model-a",
+                "--session-dir",
+                "{topic_dir}/pi-sessions",
+                "--session-id",
+                "pi-session-1",
+                "{prompt}",
+            ],
+        ),
+        (
+            "pi",
+            True,
+            [
+                "pi",
+                "-p",
+                "--mode",
+                "json",
+                "--model",
+                "model-a",
+                "--session-dir",
+                "{topic_dir}/pi-sessions",
+                "--session",
+                "{pi_session_path}",
+                "{prompt}",
+            ],
+        ),
+        (
+            "claude",
+            False,
+            [
+                "claude",
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "model-a",
+                "--add-dir",
+                "{topic_dir}",
+                "--session-id",
+                "claude-session-1",
+                "{prompt}",
+            ],
+        ),
+        (
+            "claude",
+            True,
+            [
+                "claude",
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "model-a",
+                "--add-dir",
+                "{topic_dir}",
+                "--resume",
+                "claude-session-1",
+                "{prompt}",
+            ],
+        ),
+        (
+            "codex",
+            False,
+            [
+                "codex",
+                "exec",
+                "--json",
+                "--model",
+                "model-a",
+                "--cd",
+                "{working_dir}",
+                "--sandbox",
+                "workspace-write",
+                "--add-dir",
+                "{topic_dir}",
+                "{prompt}",
+            ],
+        ),
+        (
+            "codex",
+            True,
+            [
+                "codex",
+                "exec",
+                "--json",
+                "--model",
+                "model-a",
+                "--cd",
+                "{working_dir}",
+                "--sandbox",
+                "workspace-write",
+                "--add-dir",
+                "{topic_dir}",
+                "resume",
+                "codex-thread-1",
+                "{prompt}",
+            ],
+        ),
+    ],
+)
+def test_launch_phase_contract(
+    working_dir: Path,
+    topic_dir: Path,
+    cli: runner.CliName,
+    established: bool,
+    expected_command: list[str],
+) -> None:
+    session = arrange_native_session(cli, established, topic_dir)
+    role = arrange_role(cli, session)
+
+    command = runner.build_turn_command(
+        role, working_dir, topic_dir, PROMPT, session, False
+    )
+
+    assert command == expand_command(expected_command, working_dir, topic_dir, session)
+
+
+@pytest.mark.parametrize(
+    ("cli", "established", "expected_command"),
+    [
+        (
+            "agent",
+            True,
+            [
+                "agent",
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "model-a",
+                "--workspace",
+                "{working_dir}",
+                "--add-dir",
+                "{topic_dir}",
+                "--force",
+                "--resume",
+                "chat-1",
+                "{prompt}",
+            ],
+        ),
+        (
+            "claude",
+            False,
+            [
+                "claude",
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "model-a",
+                "--add-dir",
+                "{topic_dir}",
+                "--permission-mode",
+                "bypassPermissions",
+                "--session-id",
+                "claude-session-1",
+                "{prompt}",
+            ],
+        ),
+        (
+            "codex",
+            False,
+            [
+                "codex",
+                "exec",
+                "--json",
+                "--model",
+                "model-a",
+                "--cd",
+                "{working_dir}",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "{prompt}",
+            ],
+        ),
+    ],
+)
+def test_permission_bypass_contract(
+    working_dir: Path,
+    topic_dir: Path,
+    cli: runner.CliName,
+    established: bool,
+    expected_command: list[str],
+) -> None:
+    session = arrange_native_session(cli, established, topic_dir)
+    role = arrange_role(cli, session)
+
+    command = runner.build_turn_command(
+        role, working_dir, topic_dir, PROMPT, session, True
+    )
+
+    assert command == expand_command(expected_command, working_dir, topic_dir, session)
+
+
+def test_pi_rejects_permission_bypass() -> None:
+    role = runner.Role(cli="pi", model="model-a")
+
+    with pytest.raises(runner.RunnerError) as raised:
+        runner.check_bypass_supported("reviewer", role, True)
+
+    assert "--reviewer-bypass-permissions" in str(raised.value)
+    assert "no native approval-bypass flag" in str(raised.value)
