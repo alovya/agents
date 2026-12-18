@@ -5,7 +5,7 @@ description: Run a task brief through a standalone reviewer-planned implementor 
 
 # Run an implementor and reviewer cycle
 
-Use this skill when the user asks to run a task through an implementor and reviewer cycle. The interactive chat supplies the task brief. A reviewer plans once per brief, an implementor works, and the reviewer accepts the work or sends actionable feedback straight back to the same implementor session. Each turn is a separate foreground process that exits; there is no polling, no human input between turns and no dependency on another skill.
+Use this skill when the user asks to run a task through an implementor and reviewer cycle. The interactive chat supplies the task brief. A reviewer plans once per brief, an implementor works, and the reviewer accepts the work or sends actionable feedback straight back to the same implementor session. Each turn is a separate foreground process that exits; there is no inter-agent polling, no human input between turns and no dependency on another skill.
 
 ## Requirements
 
@@ -28,7 +28,7 @@ python3 "$runner_path" run --topic widget-fix --working-dir "$working_dir" \
   --implementor-cli codex --implementor-model "$implementor_model"
 ```
 
-A first-use refusal ends with `; configuration not pinned`. That includes a missing or invalid option, a missing or blank brief and a Pi bypass request. Fix the cause and rerun the full first-use command above; nothing was pinned or launched.
+A first-use configuration refusal ends with `; configuration not pinned` (for example a missing or invalid configuration value, a missing or blank brief or a Pi bypass request). Command-line syntax errors such as an unknown flag or missing option value fail earlier during argument parsing without that suffix. Fix the cause and rerun the full first-use command above; nothing was pinned or launched.
 
 ## Situations after the first use
 
@@ -65,7 +65,7 @@ python3 "$runner_path" run --topic widget-fix
 Only to supersede unfinished work, prepare with:
 
 ```bash
-python3 "$runner_path" prepare --topic widget-fix --abandon-incomplete-cycle
+cycle_dir=$(python3 "$runner_path" prepare --topic widget-fix --abandon-incomplete-cycle) || exit 1
 ```
 
 Then write the new brief and run.
@@ -82,7 +82,7 @@ Then write the new brief and run.
 - The runner refuses a topic while another runner holds its lock. Run one invocation at a time.
 - The default budget is five cycles per invocation. Use `--max-cycles` to choose another positive integer.
 - There is no automatic timeout.
-- Cancellation with SIGINT or SIGTERM ends every agent process before the topic is released.
+- Cancellation with SIGINT or SIGTERM terminates the active agent's process group before releasing the topic lock; if process-group cleanup cannot be confirmed, the runner reports a cleanup failure and releases the lock without advancing progress, so verify no agent processes remain before retrying. If the runner itself is abruptly killed with SIGKILL, the OS releases its topic lock while a separately launched agent process group may still be running; verify no agent processes remain before retrying.
 - Validation is fail-fast. A failed native reply fails the turn even when the CLI exits zero.
 - Unconfirmed turns are retried normally, not exactly once, in the same session once that session exists. A first launch that never created a session starts a fresh one on retry. An established session is never replaced.
 - Do not act in the chat between turns. Each invocation runs its turns and exits.
@@ -90,7 +90,7 @@ Then write the new brief and run.
 
 ## Handback
 
-Exit status is authoritative; never infer acceptance from files. Exit 2 is an argument-parsing error from the command line itself; fix the command, because nothing was run.
+Exit status is authoritative; never infer acceptance from files. Expected runner failures, including command-line usage errors, exit 1 with a final diagnostic line when stderr remains available.
 
 - Exit 0 means the reviewer accepted. Read and summarise the `FEEDBACK.md` named in the `accepted:` line.
 - If that line was not captured, for example because stderr was disconnected, the run was still accepted. Find the accepted cycle in `$AGENTS_REPO_ROOT/.cycles/<topic>/topic.json`: its `next_turn` is `accepted` and its `current_cycle` names the cycle whose `FEEDBACK.md` to read. Do not use the cycle that `prepare` printed, because a continuation may accept a later cycle.
@@ -109,7 +109,10 @@ Exit status is authoritative; never infer acceptance from files. Exit 2 is an ar
 | `Cannot resume the <role> <cli> session <id>: …` or `The <role> pi session <id> was replaced: …` | the session is lost and stays lost, so every rerun reports the same thing; report it to the user and do not keep rerunning |
 | `Cannot bypass permissions for the <role>: pi has no native approval-bypass flag; …` | the same command without `--<role>-bypass-permissions` |
 | `Required input … is missing or blank.` or `Cycle directory … already exists; refusing to record cycle N.` | a rerun repeats the refusal; report it to the user and rerun only after the named file or directory is fixed |
-| anything else, such as `… did not succeed: exit status …, completion …, identity …; see <stderr path>`, `agent create-chat exited …`, `Transcript … is not valid JSONL` or `Verdict … is not valid JSON` | report it verbatim; `python3 "$runner_path" run --topic widget-fix` retries the unconfirmed turn |
+| `the following arguments are required:` / `unrecognized arguments:` / `invalid choice:` / `expected one argument` | fix the command-line syntax and repeat the intended command; do not blindly run a bare rerun |
+| `Process group … did not empty` or `Process … did not exit after SIGKILL` | verify no agent processes remain before retrying |
+| `… reported invalid evidence:` | inspect the named stderr/transcript for contradictory or malformed native events before retrying |
+| anything else, such as `… did not succeed: exit status …, completion …, identity …; see <stderr path>`, `… session was not established: …`, `agent create-chat exited …`, `Transcript … is not valid JSONL` or `Verdict … is not valid JSON` | report it verbatim; `python3 "$runner_path" run --topic widget-fix` retries the unconfirmed turn |
 
 A `rejected:` line is never the final line: the runner starts the next cycle straight away. When the budget runs out, the final line is the budget line; summarise the `FEEDBACK.md` it names. Each invocation gets its own budget, five cycles by default; add `--max-cycles 3` (or another positive integer) to the rerun only when the user wants a different budget.
 

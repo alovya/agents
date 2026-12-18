@@ -6,6 +6,8 @@ import signal
 import subprocess
 import sys
 import threading
+import time
+import tracemalloc
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -14,9 +16,7 @@ from typing import BinaryIO, Callable, Iterator, Literal
 
 import pytest
 
-SKILL_DIR = (
-    Path(__file__).resolve().parents[1] / "skills" / "run-implementor-reviewer-cycle"
-)
+SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "run-implementor-reviewer-cycle"
 RUNNER_PATH = SKILL_DIR / "run_implementor_reviewer_cycle.py"
 sys.path.insert(0, str(SKILL_DIR))
 
@@ -76,7 +76,7 @@ def cycle_dir(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def topic_dir(tmp_path: Path) -> Path:
-    topic_dir = tmp_path / "topic directory"
+    topic_dir = tmp_path / "widget"
     topic_dir.mkdir()
     return topic_dir
 
@@ -161,9 +161,7 @@ class SpawnRecorder:
         self._real_spawn_process = runner.spawn_process
         monkeypatch.setattr(runner, "spawn_process", self._spawn_process)
 
-    def _spawn_process(
-        self, command: list[str], working_dir: Path
-    ) -> subprocess.Popen[bytes]:
+    def _spawn_process(self, command: list[str], working_dir: Path) -> subprocess.Popen[bytes]:
         process = self._real_spawn_process(command, working_dir)
         self.children.append(process)
         if self.signal_at_launch is not None:
@@ -180,8 +178,8 @@ def spawn_recorder(monkeypatch: pytest.MonkeyPatch) -> SpawnRecorder:
 class AgentOutcome:
     """One arranged external invocation, consumed in order by every spawn (including agent create-chat)."""
 
-    writes: tuple[tuple[Path, str], ...] = ()
-    stdout: bytes | None = None
+    writes: tuple[tuple[Path, str | bytes], ...] = ()
+    stdout: bytes | Callable[[list[str]], bytes] | None = None
     completion: Literal["succeeded", "failed", "absent"] = "succeeded"
     exit_status: Literal[0, 1] = 0
     creates_pi_session: bool = True
@@ -213,27 +211,20 @@ class ExternalAgents:
         self._outcomes.extend(outcomes)
 
     def turns(self) -> list[str]:
-        return [
-            request.handoff["turn"]
-            for request in self.requests
-            if request.handoff is not None
-        ]
+        return [request.handoff["turn"] for request in self.requests if request.handoff is not None]
 
-    def _spawn_process(
-        self, command: list[str], working_dir: Path
-    ) -> subprocess.Popen[bytes]:
+    def _spawn_process(self, command: list[str], working_dir: Path) -> subprocess.Popen[bytes]:
         outcome = self._outcomes.pop(0)
-        self.requests.append(
-            AgentRequest(command, working_dir, self._find_handoff(command))
-        )
+        self.requests.append(AgentRequest(command, working_dir, self._find_handoff(command)))
         for file_path, content in outcome.writes:
             file_path.parent.mkdir(parents=True, exist_ok=True)
-            file_path.write_text(content)
+            if isinstance(content, bytes):
+                file_path.write_bytes(content)
+            else:
+                file_path.write_text(content)
         self._create_pi_session_file(command, working_dir, outcome)
         replay_path = self._write_replay(command, working_dir, outcome)
-        process = self._real_spawn_process(
-            self._build_replay_command(outcome, replay_path), working_dir
-        )
+        process = self._real_spawn_process(self._build_replay_command(outcome, replay_path), working_dir)
         self.children.append(process)
         if outcome.signal_runner_at_launch is not None:
             os.kill(os.getpid(), outcome.signal_runner_at_launch)
@@ -246,27 +237,19 @@ class ExternalAgents:
                 return json.loads(handoff_path.read_text())
         return None
 
-    def _create_pi_session_file(
-        self, command: list[str], working_dir: Path, outcome: AgentOutcome
-    ) -> None:
-        if (
-            command[0] != "pi"
-            or "--session-id" not in command
-            or not outcome.creates_pi_session
-        ):
+    def _create_pi_session_file(self, command: list[str], working_dir: Path, outcome: AgentOutcome) -> None:
+        if command[0] != "pi" or "--session-id" not in command or not outcome.creates_pi_session:
             return
         sessions_dir = Path(read_option_value(command, "--session-dir"))
         session_id = read_option_value(command, "--session-id")
         sessions_dir.mkdir(parents=True, exist_ok=True)
         session_path = sessions_dir / f"2026-01-01T00-00-00_{session_id}.jsonl"
-        session_path.write_bytes(
-            native_records("pi", session_id, working_dir, outcome.completion)
-        )
+        session_path.write_bytes(native_records("pi", session_id, working_dir, outcome.completion))
 
-    def _write_replay(
-        self, command: list[str], working_dir: Path, outcome: AgentOutcome
-    ) -> Path:
-        if outcome.stdout is not None:
+    def _write_replay(self, command: list[str], working_dir: Path, outcome: AgentOutcome) -> Path:
+        if callable(outcome.stdout):
+            content = outcome.stdout(command)
+        elif outcome.stdout is not None:
             content = outcome.stdout
         elif command[:2] == ["agent", "create-chat"]:
             content = f"{uuid.uuid4()}\n".encode()
@@ -295,9 +278,7 @@ class ExternalAgents:
             return read_option_value(command, "resume")
         return outcome.codex_thread_id
 
-    def _build_replay_command(
-        self, outcome: AgentOutcome, replay_path: Path
-    ) -> list[str]:
+    def _build_replay_command(self, outcome: AgentOutcome, replay_path: Path) -> list[str]:
         index = len(self.requests)
         missing_path = self._root_dir / f"missing-{index:03d}.txt"
         if outcome.hold_open_path is not None:
@@ -349,13 +330,7 @@ def native_records(
     else:
         records.append({"type": "thread.started", "thread_id": session_id})
         if completion != "absent":
-            records.append(
-                {
-                    "type": "turn.completed"
-                    if completion == "succeeded"
-                    else "turn.failed"
-                }
-            )
+            records.append({"type": "turn.completed" if completion == "succeeded" else "turn.failed"})
     return b"".join(json.dumps(record).encode() + b"\n" for record in records)
 
 
@@ -489,19 +464,15 @@ def test_prepare_protects_a_started_cycle_without_plan_attempts(
     topic_dir.mkdir(parents=True)
     working_dir = root_dir / "work tree"
     working_dir.mkdir()
-    reviewer = runner.Role(
-        cli="claude", model="review-model", session_id="review-session"
-    )
-    implementor = runner.Role(
-        cli="codex", model="implement-model", session_id="implement-session"
-    )
+    reviewer = runner.Role(cli="claude", model="review-model", session_id="review-session")
+    implementor = runner.Role(cli="codex", model="implement-model", session_id="implement-session")
     started_topic = runner.Topic(
         topic="widget",
         current_cycle=1,
         next_turn=next_turn,
         brief_cycle=1,
-        feedback_cycle=1,
-        implementation_attempt=2,
+        feedback_cycle=None,
+        implementation_attempt=2 if next_turn == "review" else None,
         working_dir=working_dir,
         reviewer=reviewer,
         implementor=implementor,
@@ -580,11 +551,17 @@ def test_prepare_refuses_an_unrecorded_next_directory_without_recording(
 ) -> None:
     topic_dir = root_dir / ".cycles" / "widget"
     topic_dir.mkdir(parents=True)
+    working_dir = root_dir / "work tree"
+    working_dir.mkdir(exist_ok=True)
     accepted_topic = runner.Topic(
         topic="widget",
         current_cycle=1,
         next_turn="accepted",
         brief_cycle=1,
+        implementation_attempt=1,
+        working_dir=working_dir,
+        reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
+        implementor=runner.Role("codex", "model-i", session_id="imp-1"),
     )
     runner.save_topic(topic_dir, accepted_topic)
     next_cycle_dir = topic_dir / "cycle-02"
@@ -670,11 +647,19 @@ def test_prepare_preserves_an_earlier_brief_when_a_temporary_name_is_occupied(
 ) -> None:
     topic_dir = root_dir / ".cycles" / "widget"
     topic_dir.mkdir(parents=True)
+    working_dir = root_dir / "work tree"
+    working_dir.mkdir(exist_ok=True)
+    reviewer = runner.Role("claude", "model-r", session_id="rev-1")
+    implementor = runner.Role("codex", "model-i", session_id="imp-1")
     accepted_topic = runner.Topic(
         topic="widget",
         current_cycle=1,
         next_turn="accepted",
         brief_cycle=1,
+        implementation_attempt=1,
+        working_dir=working_dir,
+        reviewer=reviewer,
+        implementor=implementor,
     )
     runner.save_topic(topic_dir, accepted_topic)
     brief_path = topic_dir / "cycle-01" / "REVIEWER_PROMPT.md"
@@ -696,6 +681,9 @@ def test_prepare_preserves_an_earlier_brief_when_a_temporary_name_is_occupied(
         current_cycle=2,
         next_turn="plan",
         brief_cycle=2,
+        working_dir=working_dir,
+        reviewer=reviewer,
+        implementor=implementor,
     )
 
 
@@ -779,6 +767,111 @@ def test_prepare_reports_invalid_manifest_values(
     assert sorted(path.name for path in topic_dir.glob("cycle-*")) == ["cycle-01"]
 
 
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("topic", "different"),
+        ("brief_cycle", 1),
+        ("feedback_cycle", 1),
+        ("working_dir", "relative"),
+        ("reviewer", None),
+        ("reviewer.cli", "other"),
+        ("reviewer.model", " "),
+        ("reviewer.session_id", 123),
+        ("implementation_attempt", True),
+    ],
+)
+def test_invalid_new_plan_preserves_history(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+    field: str,
+    bad_value: object,
+) -> None:
+    """Reject any corrupt manifest field before touching files or launching agents."""
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    cycle_one_dir = runner.derive_cycle_dir(topic_dir, 1)
+    sentinel_path = cycle_one_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
+    sentinel_path.write_text("earlier plan sentinel\n")
+    cycle_two_dir = runner.derive_cycle_dir(topic_dir, 2)
+    cycle_two_dir.mkdir()
+    (cycle_two_dir / runner.REVIEWER_PROMPT_FILENAME).write_text("second brief\n")
+    valid_topic = runner.Topic(
+        topic="widget",
+        current_cycle=2,
+        next_turn="plan",
+        brief_cycle=2,
+        working_dir=working_dir,
+        reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
+        implementor=runner.Role("claude", "model-i", session_id="imp-1"),
+    )
+    runner.save_topic(topic_dir, valid_topic)
+    manifest_path = runner.derive_manifest_path(topic_dir)
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if "." in field:
+        parent, child = field.split(".", 1)
+        raw[parent][child] = bad_value
+    else:
+        raw[field] = bad_value
+    manifest_path.write_text(json.dumps(raw), encoding="utf-8")
+    before = {
+        path.relative_to(topic_dir): path.read_bytes()
+        for path in sorted(topic_dir.rglob("*"))
+        if path.is_file() and path.name != runner.LOCK_FILENAME
+    }
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    capfd.readouterr()
+
+    for argv in (["run", "--topic", "widget"], ["prepare", "--topic", "widget"]):
+        status = runner.main(argv)
+        stderr = capfd.readouterr().err
+        assert status == 1
+        assert "topic.json" in stderr
+        after = {
+            path.relative_to(topic_dir): path.read_bytes()
+            for path in sorted(topic_dir.rglob("*"))
+            if path.is_file() and path.name != runner.LOCK_FILENAME
+        }
+        assert after == before
+        assert not agents.requests
+
+
+@pytest.mark.parametrize("bad_working_dir", ["", "   "])
+def test_blank_working_dir_is_refused_before_pinning(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+    bad_working_dir: str,
+) -> None:
+    """Reject blank or whitespace --working-dir before Path.resolve()."""
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    argv = [
+        "run",
+        "--topic",
+        "widget",
+        "--working-dir",
+        bad_working_dir,
+        "--reviewer-cli",
+        "claude",
+        "--reviewer-model",
+        "model-r",
+        "--implementor-cli",
+        "claude",
+        "--implementor-model",
+        "model-i",
+    ]
+    status = runner.main(argv)
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert "configuration not pinned" in stderr
+    assert runner.load_topic(topic_dir).working_dir is None
+
+
 @pytest.mark.parametrize("verdict", ["accepted", "rejected"])
 def test_prepare_advances_from_both_terminal_states(
     invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
@@ -789,18 +882,14 @@ def test_prepare_advances_from_both_terminal_states(
     topic_dir.mkdir(parents=True)
     working_dir = root_dir / "work tree"
     working_dir.mkdir()
-    reviewer = runner.Role(
-        cli="claude", model="review-model", session_id="review-session"
-    )
-    implementor = runner.Role(
-        cli="codex", model="implement-model", session_id="implement-session"
-    )
+    reviewer = runner.Role(cli="claude", model="review-model", session_id="review-session")
+    implementor = runner.Role(cli="codex", model="implement-model", session_id="implement-session")
     finished_topic = runner.Topic(
         topic="widget",
         current_cycle=2,
         next_turn=verdict,
         brief_cycle=2,
-        feedback_cycle=2,
+        feedback_cycle=None,
         implementation_attempt=1,
         working_dir=working_dir,
         reviewer=reviewer,
@@ -829,10 +918,19 @@ def test_prepare_numbers_past_ninety_nine(
 ) -> None:
     topic_dir = root_dir / ".cycles" / "widget"
     topic_dir.mkdir(parents=True)
+    working_dir = root_dir / "work tree"
+    working_dir.mkdir(exist_ok=True)
     runner.save_topic(
         topic_dir,
         runner.Topic(
-            topic="widget", current_cycle=99, next_turn="accepted", brief_cycle=99
+            topic="widget",
+            current_cycle=99,
+            next_turn="accepted",
+            brief_cycle=99,
+            implementation_attempt=1,
+            working_dir=working_dir,
+            reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
+            implementor=runner.Role("codex", "model-i", session_id="imp-1"),
         ),
     )
 
@@ -867,7 +965,7 @@ def test_prepare_honours_a_held_topic_lock(
 
 
 def test_save_and_load_topic_round_trip_every_field(tmp_path: Path) -> None:
-    topic_dir = tmp_path / "topic"
+    topic_dir = tmp_path / "widget"
     topic_dir.mkdir()
     working_dir = tmp_path / "work tree"
     topic = runner.Topic(
@@ -875,13 +973,11 @@ def test_save_and_load_topic_round_trip_every_field(tmp_path: Path) -> None:
         current_cycle=4,
         next_turn="review",
         brief_cycle=3,
-        feedback_cycle=2,
+        feedback_cycle=3,
         implementation_attempt=7,
         working_dir=working_dir,
-        reviewer=runner.Role(
-            cli="claude", model="review-model", session_id="review-session"
-        ),
-        implementor=runner.Role(cli="codex", model="implement-model", session_id=None),
+        reviewer=runner.Role(cli="claude", model="review-model", session_id="review-session"),
+        implementor=runner.Role(cli="codex", model="implement-model", session_id="implement-session"),
     )
 
     runner.save_topic(topic_dir, topic)
@@ -897,7 +993,7 @@ def test_save_and_load_topic_round_trip_every_field(tmp_path: Path) -> None:
     assert raw_topic["implementor"] == {
         "cli": "codex",
         "model": "implement-model",
-        "session_id": None,
+        "session_id": "implement-session",
     }
     assert runner.load_topic(tmp_path / "missing") is None
 
@@ -1239,15 +1335,10 @@ def test_abort_empties_the_process_group_and_keeps_captured_output(
     if abort == "SIGTERM at launch":
         spawn_recorder.signal_at_launch = signal.SIGTERM
     previous_handlers = {
-        signal_number: signal.getsignal(signal_number)
-        for signal_number in (signal.SIGINT, signal.SIGTERM)
+        signal_number: signal.getsignal(signal_number) for signal_number in (signal.SIGINT, signal.SIGTERM)
     }
     writer = BackgroundThread(write_and_hold) if abort != "SIGTERM at launch" else None
-    observer = (
-        BackgroundThread(signal_after_mirror)
-        if abort in ("SIGTERM", "SIGINT")
-        else None
-    )
+    observer = BackgroundThread(signal_after_mirror) if abort in ("SIGTERM", "SIGINT") else None
     try:
         with runner.defer_cancellation() as cancellation:
             invocation = build_invocation(
@@ -1263,9 +1354,7 @@ def test_abort_empties_the_process_group_and_keeps_captured_output(
                         stdout_path,
                         attempt.stderr_path,
                         invocation,
-                        on_stdout_line=(
-                            raise_from_observer if abort == "observer" else None
-                        ),
+                        on_stdout_line=(raise_from_observer if abort == "observer" else None),
                     )
             finally:
                 stop_writing.set()
@@ -1287,6 +1376,464 @@ def test_abort_empties_the_process_group_and_keeps_captured_output(
     finally:
         stdout_sink.close()
         os.close(stdout_read_fd)
+
+
+@contextmanager
+def _child_closed_pipes(group_path_str: str, ready_path_str: str) -> None:
+    Path(group_path_str).write_text(str(os.getpgrp()), encoding="utf-8")
+    os.close(1)
+    os.close(2)
+    Path(ready_path_str).write_text("ready", encoding="utf-8")
+    time.sleep(30)
+
+
+def _child_stalled_stream(group_path_str: str, ready_path_str: str, stream_fd_str: str) -> None:
+    Path(group_path_str).write_text(str(os.getpgrp()), encoding="utf-8")
+    pending = memoryview(b"x" * 262144)
+    stream_fd = int(stream_fd_str)
+    while pending:
+        pending = pending[os.write(stream_fd, pending) :]
+    Path(ready_path_str).write_text("ready", encoding="utf-8")
+    time.sleep(30)
+
+
+def _child_exits_with_stalled_stdout(group_path_str: str) -> None:
+    Path(group_path_str).write_text(str(os.getpgrp()), encoding="utf-8")
+    pending = memoryview(b"x" * 262144)
+    while pending:
+        pending = pending[os.write(1, pending) :]
+
+
+def _child_fork_retains_pipe(group_path_str: str) -> None:
+    Path(group_path_str).write_text(str(os.getpgrp()), encoding="utf-8")
+    os.write(1, b"leader output\n")
+    if os.fork() == 0:
+        time.sleep(30)
+        os._exit(0)
+    raise SystemExit(7)
+
+
+def _child_trap_sigterm(group_path_str: str, ready_path_str: str, trapped_path_str: str, release_path_str: str) -> None:
+    Path(group_path_str).write_text(str(os.getpgrp()), encoding="utf-8")
+
+    def on_term(_signum: int, _frame: object) -> None:
+        Path(trapped_path_str).write_text("trapped", encoding="utf-8")
+        while not Path(release_path_str).exists():
+            time.sleep(0.01)
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
+    Path(ready_path_str).write_text("ready", encoding="utf-8")
+    while True:
+        time.sleep(0.1)
+
+
+def _build_helper_command(function_name: str, *arguments: str) -> list[str]:
+    test_dir = str(Path(__file__).resolve().parent)
+    code = f"import sys; sys.path.insert(0, {test_dir!r}); import test_run_implementor_reviewer_cycle as mod; mod.{function_name}(*sys.argv[1:])"
+    return [sys.executable, "-c", code, *arguments]
+
+
+def _driver_run_process(
+    working_dir_str: str,
+    transcript_path_str: str,
+    stderr_path_str: str,
+    child_function_name: str,
+    *child_arguments: str,
+) -> None:
+    command = _build_helper_command(child_function_name, *child_arguments)
+    with runner.defer_cancellation() as cancellation:
+        live_output = runner.LiveOutput(sys.stdout.buffer, sys.stderr.buffer)
+        live_output.attach_cancellation(cancellation)
+        invocation = runner.Invocation(live_output, cancellation)
+        try:
+            exit_status = runner.run_process(
+                command,
+                Path(working_dir_str),
+                Path(transcript_path_str),
+                Path(stderr_path_str),
+                invocation,
+            )
+            raise SystemExit(exit_status)
+        except runner.Cancelled as error:
+            live_output.report(str(error), nonblocking_best_effort=True)
+            raise SystemExit(1)
+
+
+def _driver_run_cli_with_trap(
+    working_dir_str: str,
+    group_path_str: str,
+    ready_path_str: str,
+    trapped_path_str: str,
+    release_path_str: str,
+) -> None:
+    real_spawn = runner.spawn_process
+    trap_command = _build_helper_command(
+        "_child_trap_sigterm",
+        group_path_str,
+        ready_path_str,
+        trapped_path_str,
+        release_path_str,
+    )
+    runner.spawn_process = lambda _cmd, working_dir: real_spawn(trap_command, working_dir)
+    status = runner.main(build_run_arguments(Path(working_dir_str)))
+    raise SystemExit(status)
+
+
+@contextmanager
+def isolated_driver(
+    command: list[str], environment: dict[str, str], child_group_path: Path | None = None
+) -> Iterator[subprocess.Popen[bytes]]:
+    driver = subprocess.Popen(
+        command,
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        yield driver
+    finally:
+        if driver.poll() is None:
+            try:
+                os.killpg(driver.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            driver.wait(timeout=5)
+        if child_group_path is not None and child_group_path.is_file():
+            group_text = child_group_path.read_text(encoding="utf-8").strip()
+            if group_text.isdecimal():
+                try:
+                    os.killpg(int(group_text), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        for stream in (driver.stdout, driver.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def wait_for_file_text(file_path: Path, timeout_seconds: float = 5.0) -> str:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if file_path.is_file():
+            content = file_path.read_text(encoding="utf-8").strip()
+            if content:
+                return content
+        time.sleep(0.01)
+    raise AssertionError(f"Timed out waiting for {file_path}")
+
+
+@pytest.mark.parametrize("scenario", ["closed pipes", "stalled stdout", "stalled stderr"])
+def test_cancel_while_child_is_alive(tmp_path: Path, working_dir: Path, cycle_dir: Path, scenario: str) -> None:
+    """Cancel a live child even when its pipes are closed or a live mirror is full."""
+    ready_path, group_path = tmp_path / "ready.txt", tmp_path / "group.txt"
+    transcript_path, stderr_path = cycle_dir / "plan-01.jsonl", cycle_dir / "plan-01.stderr.txt"
+    transcript_path.touch()
+    stderr_path.touch()
+    if scenario == "closed pipes":
+        child_args = ("_child_closed_pipes", str(group_path), str(ready_path))
+        expected = b""
+    else:
+        stream_fd = "1" if scenario == "stalled stdout" else "2"
+        child_args = ("_child_stalled_stream", str(group_path), str(ready_path), stream_fd)
+        expected = b"x" * 262144
+    driver_command = _build_helper_command(
+        "_driver_run_process", str(working_dir), str(transcript_path), str(stderr_path), *child_args
+    )
+    with isolated_driver(driver_command, os.environ.copy(), group_path) as driver:
+        assert wait_for_file_text(ready_path) == "ready"
+        group_id = int(wait_for_file_text(group_path))
+        capture_path = stderr_path if scenario == "stalled stderr" else transcript_path
+        deadline = time.monotonic() + 5.0
+        while capture_path.stat().st_size < len(expected):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        os.kill(driver.pid, signal.SIGTERM)
+        assert driver.wait(timeout=5) == 1
+        assert capture_path.read_bytes() == expected
+        with pytest.raises(ProcessLookupError):
+            os.killpg(group_id, 0)
+
+
+def test_leader_exit_does_not_wait_for_descendant(tmp_path: Path, working_dir: Path, cycle_dir: Path) -> None:
+    """Exit promptly when the leader exits even if a descendant retains its pipes."""
+    group_path = tmp_path / "group.txt"
+    transcript_path, stderr_path = cycle_dir / "plan-01.jsonl", cycle_dir / "plan-01.stderr.txt"
+    transcript_path.touch()
+    stderr_path.touch()
+    driver_command = _build_helper_command(
+        "_driver_run_process",
+        str(working_dir),
+        str(transcript_path),
+        str(stderr_path),
+        "_child_fork_retains_pipe",
+        str(group_path),
+    )
+    with isolated_driver(driver_command, os.environ.copy(), group_path) as driver:
+        assert driver.wait(timeout=5) == 7
+        group_id = int(wait_for_file_text(group_path))
+        assert transcript_path.read_bytes() == b"leader output\n"
+        with pytest.raises(ProcessLookupError):
+            os.killpg(group_id, 0)
+
+
+def test_lock_spans_abort_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, root_dir: Path, working_dir: Path
+) -> None:
+    """Keep the real run() topic lock held until abort cleanup empties the process group."""
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    group_path, ready_path = tmp_path / "group.txt", tmp_path / "ready.txt"
+    trapped_path, release_path = tmp_path / "trapped.txt", tmp_path / "release.txt"
+    environment = {**os.environ, "AGENTS_REPO_ROOT": str(root_dir)}
+    driver_command = _build_helper_command(
+        "_driver_run_cli_with_trap",
+        str(working_dir),
+        str(group_path),
+        str(ready_path),
+        str(trapped_path),
+        str(release_path),
+    )
+    try:
+        with isolated_driver(driver_command, environment, group_path) as driver:
+            assert wait_for_file_text(ready_path) == "ready"
+            os.kill(driver.pid, signal.SIGINT)
+            assert wait_for_file_text(trapped_path) == "trapped"
+            for cmd in (("prepare", "--topic", "widget"), ("run", "--topic", "widget")):
+                refusal = invoke(RUNNER_PATH, environment, *cmd)
+                assert refusal.returncode == 1 and "already locked" in refusal.stderr
+            release_path.write_text("go", encoding="utf-8")
+            assert driver.wait(timeout=5) == 1
+            with runner.lock_topic(topic_dir):
+                pass
+    finally:
+        release_path.write_text("go", encoding="utf-8")
+
+
+def test_cancel_after_leader_exit_with_stalled_mirror(tmp_path: Path, working_dir: Path, cycle_dir: Path) -> None:
+    """Abandon stalled live mirroring on SIGTERM after the child has already exited."""
+    group_path = tmp_path / "group.txt"
+    transcript_path = cycle_dir / "plan-01.jsonl"
+    stderr_path = cycle_dir / "plan-01.stderr.txt"
+    transcript_path.touch()
+    stderr_path.touch()
+    expected = b"x" * 262144
+    driver_command = _build_helper_command(
+        "_driver_run_process",
+        str(working_dir),
+        str(transcript_path),
+        str(stderr_path),
+        "_child_exits_with_stalled_stdout",
+        str(group_path),
+    )
+    with isolated_driver(driver_command, os.environ.copy(), group_path) as driver:
+        group_id = int(wait_for_file_text(group_path))
+        deadline = time.monotonic() + 5.0
+        while transcript_path.stat().st_size < len(expected):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(group_id, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
+        os.kill(driver.pid, signal.SIGTERM)
+        assert driver.wait(timeout=5) == 0
+        assert transcript_path.read_bytes() == expected
+
+
+def test_cancellation_unblocks_full_stderr_diagnostic() -> None:
+    """A full stderr pipe must not block cancellation during lifecycle diagnostics."""
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    try:
+        while True:
+            try:
+                os.write(write_fd, b"z" * 4096)
+            except BlockingIOError:
+                break
+        os.set_blocking(write_fd, True)
+        with os.fdopen(write_fd, "wb") as stderr_stream, runner.defer_cancellation() as cancellation:
+            live_output = runner.LiveOutput(io.BytesIO(), stderr_stream)
+            live_output.attach_cancellation(cancellation)
+            timer = threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM))
+            timer.start()
+            try:
+                with pytest.raises(runner.Cancelled, match="SIGTERM"):
+                    live_output.report("widget cycle 1: plan attempt 01 via claude")
+            finally:
+                timer.cancel()
+    finally:
+        os.close(read_fd)
+
+
+def test_observer_abort_drains_live_mirror(tmp_path: Path, working_dir: Path, cycle_dir: Path) -> None:
+    """Deliver the triggering stdout line to a connected live mirror on observer failure."""
+    attempt = runner.allocate_attempt(cycle_dir, "plan")
+    read_fd, write_fd = os.pipe()
+    source_path = tmp_path / "line.txt"
+    source_path.write_bytes(b"triggering line\n")
+
+    def fail_on_line(line: bytes) -> None:
+        raise RuntimeError("observer failed")
+
+    with os.fdopen(write_fd, "wb") as stdout_sink, runner.defer_cancellation() as cancellation:
+        invocation = build_invocation(stdout_sink, io.BytesIO(), cancellation)
+        with pytest.raises(RuntimeError, match="observer failed"):
+            runner.run_process(
+                ["cat", str(source_path)],
+                working_dir,
+                attempt.transcript_path,
+                attempt.stderr_path,
+                invocation,
+                on_stdout_line=fail_on_line,
+            )
+    try:
+        mirrored = os.read(read_fd, 4096)
+    finally:
+        os.close(read_fd)
+    assert mirrored == b"triggering line\n"
+    assert attempt.transcript_path.read_bytes() == b"triggering line\n"
+
+
+def test_supervision_setup_failure_aborts_child_and_restores_descriptor(
+    monkeypatch: pytest.MonkeyPatch, working_dir: Path, cycle_dir: Path
+) -> None:
+    """Abort the spawned child and restore mirror FD blocking mode if setup fails.
+
+    Relevant call order:
+    run_process
+    -> spawn_process (wrapped: record spawned child process for assertions)
+    -> supervise_process (real: behaviour under test)
+    -> PipeMirror (wrapped: fail on stderr mirror after stdout mirror succeeds).
+    """
+    attempt = runner.allocate_attempt(cycle_dir, "plan")
+    stdout_read_fd, stdout_write_fd = os.pipe()
+    stderr_read_fd, stderr_write_fd = os.pipe()
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_spawn = runner.spawn_process
+    real_mirror = runner.PipeMirror
+    mirror_calls = 0
+
+    def recording_spawn(command: list[str], cwd: Path) -> subprocess.Popen[bytes]:
+        process = real_spawn(command, cwd)
+        spawned.append(process)
+        return process
+
+    def failing_second_mirror(sink: runner.LiveSink, capture_path: Path) -> runner.PipeMirror:
+        nonlocal mirror_calls
+        mirror_calls += 1
+        if mirror_calls == 2:
+            raise OSError("too many open files")
+        return real_mirror(sink, capture_path)
+
+    monkeypatch.setattr(runner, "spawn_process", recording_spawn)
+    monkeypatch.setattr(runner, "PipeMirror", failing_second_mirror)
+    try:
+        with (
+            os.fdopen(stdout_write_fd, "wb") as stdout_sink,
+            os.fdopen(stderr_write_fd, "wb") as stderr_sink,
+            runner.defer_cancellation() as cancellation,
+        ):
+            invocation = build_invocation(stdout_sink, stderr_sink, cancellation)
+            with pytest.raises(OSError, match="too many open files"):
+                runner.run_process(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    working_dir,
+                    attempt.transcript_path,
+                    attempt.stderr_path,
+                    invocation,
+                )
+            assert os.get_blocking(stdout_sink.fileno()) is True
+        assert len(spawned) == 1
+        assert spawned[0].poll() is not None
+        with pytest.raises(ProcessLookupError):
+            os.killpg(spawned[0].pid, 0)
+    finally:
+        for process in spawned:
+            if process.poll() is None:
+                runner.abort_process_group(process)
+        os.close(stdout_read_fd)
+        os.close(stderr_read_fd)
+
+
+def test_ordinary_failure_exits_with_saturated_stderr_pipe(root_dir: Path) -> None:
+    """An ordinary RunnerError must still exit 1 even when stderr is full and unread."""
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    try:
+        while True:
+            try:
+                os.write(write_fd, b"z" * 4096)
+            except BlockingIOError:
+                break
+        os.set_blocking(write_fd, True)
+        environment = {**os.environ, "AGENTS_REPO_ROOT": str(root_dir)}
+        process = subprocess.Popen(
+            [sys.executable, str(RUNNER_PATH), "run", "--topic", "missing-topic"],
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+        )
+        try:
+            assert process.wait(timeout=2.0) == 1
+            assert process.stdout is not None and process.stdout.read() == b""
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=2.0)
+            if process.stdout is not None:
+                process.stdout.close()
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)
+
+
+def test_oversized_integer_in_native_stream_does_not_traceback(
+    monkeypatch: pytest.MonkeyPatch, root_dir: Path, working_dir: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """An oversized JSON integer in native stdout must not leak a ValueError traceback."""
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not limit:
+        pytest.skip("Integer string digit limit is disabled")
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    huge_line = f'{{"type": "unrelated", "value": {"9" * (limit + 10)}}}\n'.encode("utf-8")
+    agents.queue(AgentOutcome(stdout=huge_line))
+    status = runner.main(build_run_arguments(working_dir, reviewer_cli="claude"))
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert "Traceback" not in stderr
+
+
+def test_write_all_handles_short_writes_and_zero_progress() -> None:
+    """Complete short writes to attempt files and fail on zero write progress."""
+
+    class ShortWriter:
+        def __init__(self, fail_after: int | None = None) -> None:
+            self.written = bytearray()
+            self.fail_after = fail_after
+
+        def write(self, chunk: memoryview) -> int:
+            if self.fail_after is not None and len(self.written) >= self.fail_after:
+                return 0
+            count = min(3, len(chunk))
+            self.written.extend(chunk[:count])
+            return count
+
+    writer = ShortWriter()
+    runner.write_all(writer, b"first\nsecond\n")  # type: ignore[arg-type]
+    assert bytes(writer.written) == b"first\nsecond\n"
+
+    stalled_writer = ShortWriter(fail_after=3)
+    with pytest.raises(OSError, match="no write progress"):
+        runner.write_all(stalled_writer, b"first\nsecond\n")  # type: ignore[arg-type]
+    assert bytes(stalled_writer.written) == b"fir"
 
 
 def test_prepare_survives_disconnected_stdout_and_stderr(root_dir: Path) -> None:
@@ -1332,9 +1879,7 @@ def arrange_native_session(
         return runner.NativeSession(session_id=None, established=False)
     pi_session_path = None
     if cli == "pi" and established:
-        pi_session_path = (
-            topic_dir / "pi-sessions" / f"2026-01-01T00-00-00_{SESSION_IDS[cli]}.jsonl"
-        )
+        pi_session_path = topic_dir / "pi-sessions" / f"2026-01-01T00-00-00_{SESSION_IDS[cli]}.jsonl"
     return runner.NativeSession(
         session_id=SESSION_IDS[cli],
         established=established,
@@ -1511,9 +2056,7 @@ def test_launch_phase_contract(
     session = arrange_native_session(cli, established, topic_dir)
     role = arrange_role(cli, session)
 
-    command = runner.build_turn_command(
-        role, working_dir, topic_dir, PROMPT, session, False
-    )
+    command = runner.build_turn_command(role, working_dir, topic_dir, PROMPT, session, False)
 
     assert command == expand_command(expected_command, working_dir, topic_dir, session)
 
@@ -1588,9 +2131,7 @@ def test_permission_bypass_contract(
     session = arrange_native_session(cli, established, topic_dir)
     role = arrange_role(cli, session)
 
-    command = runner.build_turn_command(
-        role, working_dir, topic_dir, PROMPT, session, True
-    )
+    command = runner.build_turn_command(role, working_dir, topic_dir, PROMPT, session, True)
 
     assert command == expand_command(expected_command, working_dir, topic_dir, session)
 
@@ -1634,22 +2175,22 @@ def arrange_session_topic(
     model: str = "model-a",
 ) -> runner.Topic:
     role = runner.Role(cli=cli, model=model, session_id=session_id)
+    other_reviewer = runner.Role(cli="claude", model="model-r", session_id="reviewer-established")
+    other_implementor = runner.Role(cli="claude", model="model-i")
     topic = runner.Topic(
         topic="widget",
         current_cycle=1,
-        next_turn="implement",
+        next_turn="plan" if role_name == "reviewer" else "implement",
         brief_cycle=1,
         working_dir=working_dir,
-        reviewer=role if role_name == "reviewer" else None,
-        implementor=role if role_name == "implementor" else None,
+        reviewer=role if role_name == "reviewer" else other_reviewer,
+        implementor=role if role_name == "implementor" else other_implementor,
     )
     runner.save_topic(topic_dir, topic)
     return topic
 
 
-def allocate_session_attempt(
-    topic_dir: Path, turn: runner.TurnName = "implement"
-) -> runner.Attempt:
+def allocate_session_attempt(topic_dir: Path, turn: runner.TurnName = "implement") -> runner.Attempt:
     cycle_dir = topic_dir / "cycle-01"
     cycle_dir.mkdir(exist_ok=True)
     return runner.allocate_attempt(cycle_dir, turn)
@@ -1673,15 +2214,11 @@ def run_role_session(
     )
 
 
-def load_session_id(
-    topic_dir: Path, role_name: runner.RoleName = "implementor"
-) -> str | None:
+def load_session_id(topic_dir: Path, role_name: runner.RoleName = "implementor") -> str | None:
     return getattr(runner.load_topic(topic_dir), role_name).session_id
 
 
-def arrange_pi_session_file(
-    topic_dir: Path, working_dir: Path, session_id: str
-) -> Path:
+def arrange_pi_session_file(topic_dir: Path, working_dir: Path, session_id: str) -> Path:
     sessions_dir = topic_dir / "pi-sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     session_path = sessions_dir / f"2026-01-01T00-00-00_{session_id}.jsonl"
@@ -1689,16 +2226,12 @@ def arrange_pi_session_file(
     return session_path
 
 
-def build_expected_resume_arguments(
-    cli: runner.CliName, session_id: str, topic_dir: Path
-) -> list[str]:
+def build_expected_resume_arguments(cli: runner.CliName, session_id: str, topic_dir: Path) -> list[str]:
     match cli:
         case "agent" | "claude":
             return ["--resume", session_id]
         case "pi":
-            session_path = (
-                topic_dir / "pi-sessions" / f"2026-01-01T00-00-00_{session_id}.jsonl"
-            )
+            session_path = topic_dir / "pi-sessions" / f"2026-01-01T00-00-00_{session_id}.jsonl"
             return ["--session", str(session_path)]
         case "codex":
             return ["resume", session_id]
@@ -1751,9 +2284,7 @@ def arrange_expected_retry(
 
 
 @pytest.mark.parametrize("cli", ["agent", "pi", "codex", "claude"])
-@pytest.mark.parametrize(
-    "first_failure", ["before_native_creation", "after_native_creation"]
-)
+@pytest.mark.parametrize("first_failure", ["before_native_creation", "after_native_creation"])
 def test_failed_first_launch_keeps_only_a_resumable_session(
     monkeypatch: pytest.MonkeyPatch,
     topic_dir: Path,
@@ -1794,16 +2325,14 @@ def test_failed_first_launch_keeps_only_a_resumable_session(
 
     retry_requests = agents.requests[first_request_count:]
     retry_command = retry_requests[-1].command
-    expected_request_count, expected_retry_arguments, expected_session_id = (
-        arrange_expected_retry(
-            cli,
-            first_failure,
-            established_id,
-            agents.requests[0].command,
-            retry_command,
-            second_attempt,
-            topic_dir,
-        )
+    expected_request_count, expected_retry_arguments, expected_session_id = arrange_expected_retry(
+        cli,
+        first_failure,
+        established_id,
+        agents.requests[0].command,
+        retry_command,
+        second_attempt,
+        topic_dir,
     )
     assert len(retry_requests) == expected_request_count
     assert retry_command[-3:-1] == expected_retry_arguments
@@ -1825,11 +2354,7 @@ def arrange_lost_session(
         return [AgentOutcome(exit_status=1, stdout=b"")]
     other_dir = topic_dir / "other work"
     other_dir.mkdir()
-    return [
-        AgentOutcome(
-            stdout=native_records(cli, "other-session", other_dir, "succeeded")
-        )
-    ]
+    return [AgentOutcome(stdout=native_records(cli, "other-session", other_dir, "succeeded"))]
 
 
 @pytest.mark.parametrize("cli", ["agent", "pi", "codex", "claude"])
@@ -1900,18 +2425,14 @@ def test_replaced_pi_session_is_terminated_before_its_reply(
 
     def write_replacement_and_hold() -> None:
         with fifo_path.open("wb") as fifo_file:
-            fifo_file.write(
-                native_records("pi", "pi-replacement", working_dir, "succeeded")
-            )
+            fifo_file.write(native_records("pi", "pi-replacement", working_dir, "succeeded"))
             fifo_file.flush()
             assert runner_finished.wait(timeout=10)
 
     writer = BackgroundThread(write_replacement_and_hold)
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
-            run_role_session(
-                topic_dir, allocate_session_attempt(topic_dir), session.invocation
-            )
+            run_role_session(topic_dir, allocate_session_attempt(topic_dir), session.invocation)
     runner_finished.set()
     writer.join()
 
@@ -1953,9 +2474,7 @@ def test_cancelled_pi_start_saves_its_session_evidence(
     canceller = BackgroundThread(cancel_while_held_open)
     with active_session() as session:
         with pytest.raises(runner.Cancelled):
-            run_role_session(
-                topic_dir, allocate_session_attempt(topic_dir), session.invocation
-            )
+            run_role_session(topic_dir, allocate_session_attempt(topic_dir), session.invocation)
     runner_finished.set()
     canceller.join()
 
@@ -2003,9 +2522,7 @@ def test_zero_exit_without_native_success_fails(
     assert load_session_id(topic_dir) == established_id
 
 
-@pytest.mark.parametrize(
-    "chat_stdout", [None, b"", b"not-a-uuid\n", b"<uuid>\n<uuid>\n"]
-)
+@pytest.mark.parametrize("chat_stdout", [None, b"", b"not-a-uuid\n", b"<uuid>\n<uuid>\n"])
 def test_unusable_create_chat_output_names_the_helper_files(
     monkeypatch: pytest.MonkeyPatch,
     topic_dir: Path,
@@ -2035,9 +2552,7 @@ def test_unusable_create_chat_output_names_the_helper_files(
 
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
-            run_role_session(
-                topic_dir, attempt, session.invocation, role_name="reviewer"
-            )
+            run_role_session(topic_dir, attempt, session.invocation, role_name="reviewer")
 
     message = str(raised.value)
     assert str(attempt.chat_stdout_path) in message
@@ -2064,7 +2579,7 @@ def test_roles_keep_separate_sessions_across_reload(
     topic = runner.Topic(
         topic="widget",
         current_cycle=1,
-        next_turn="implement",
+        next_turn="plan",
         brief_cycle=1,
         working_dir=working_dir,
         reviewer=runner.Role(cli="claude", model="review-model"),
@@ -2081,13 +2596,9 @@ def test_roles_keep_separate_sessions_across_reload(
             role_name="reviewer",
         )
     with active_session() as session:
-        run_role_session(
-            topic_dir, allocate_session_attempt(topic_dir), session.invocation
-        )
+        run_role_session(topic_dir, allocate_session_attempt(topic_dir), session.invocation)
 
-    assert load_session_id(topic_dir, "reviewer") == read_option_value(
-        agents.requests[0].command, "--session-id"
-    )
+    assert load_session_id(topic_dir, "reviewer") == read_option_value(agents.requests[0].command, "--session-id")
     assert load_session_id(topic_dir) == "codex-thread-7"
     assert "review-model" in agents.requests[0].command
     assert "implement-model" in agents.requests[1].command
@@ -2108,9 +2619,7 @@ def test_bypass_applies_only_to_the_call_it_was_passed_to(
     -> build_turn_command (real: launch permissions).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
-    arrange_session_topic(
-        topic_dir, working_dir, "claude", session_id="claude-established"
-    )
+    arrange_session_topic(topic_dir, working_dir, "claude", session_id="claude-established")
     agents.queue(AgentOutcome(), AgentOutcome())
 
     with active_session() as session:
@@ -2121,9 +2630,7 @@ def test_bypass_applies_only_to_the_call_it_was_passed_to(
             bypass_permissions=True,
         )
     with active_session() as session:
-        run_role_session(
-            topic_dir, allocate_session_attempt(topic_dir), session.invocation
-        )
+        run_role_session(topic_dir, allocate_session_attempt(topic_dir), session.invocation)
 
     assert "--permission-mode" in agents.requests[0].command
     assert "bypassPermissions" in agents.requests[0].command
@@ -2211,9 +2718,7 @@ def test_codex_start_adopts_the_observed_thread_id(
     agents.queue(AgentOutcome(codex_thread_id="codex-thread-9"))
 
     with active_session() as session:
-        run_role_session(
-            topic_dir, allocate_session_attempt(topic_dir), session.invocation
-        )
+        run_role_session(topic_dir, allocate_session_attempt(topic_dir), session.invocation)
 
     assert load_session_id(topic_dir) == "codex-thread-9"
     assert "resume" not in agents.requests[0].command
@@ -2269,12 +2774,8 @@ def test_duplicate_pi_session_files_are_refused_before_spawning(
     agents = ExternalAgents(monkeypatch, topic_dir)
     arrange_session_topic(topic_dir, working_dir, "pi", session_id="pi-established")
     arrange_pi_session_file(topic_dir, working_dir, "pi-established")
-    duplicate_path = (
-        topic_dir / "pi-sessions" / "2026-01-02T00-00-00_pi-established.jsonl"
-    )
-    duplicate_path.write_bytes(
-        native_records("pi", "pi-established", working_dir, "succeeded")
-    )
+    duplicate_path = topic_dir / "pi-sessions" / "2026-01-02T00-00-00_pi-established.jsonl"
+    duplicate_path.write_bytes(native_records("pi", "pi-established", working_dir, "succeeded"))
 
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
@@ -2285,8 +2786,115 @@ def test_duplicate_pi_session_files_are_refused_before_spawning(
             )
 
     assert "Found 2" in str(raised.value)
+    assert "implementor" in str(raised.value)
+    assert "pi" in str(raised.value)
+    assert "pi-established" in str(raised.value)
     assert agents.requests == []
     assert load_session_id(topic_dir) == "pi-established"
+
+
+def test_pi_success_without_file_stays_pending(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+) -> None:
+    """A successful Pi stream without its session file cannot confirm the turn."""
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    plan_writes = ((cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME, "Implement the widget.\n"),)
+    agents.queue(AgentOutcome(creates_pi_session=False, writes=plan_writes))
+
+    first_status = runner.main(build_run_arguments(working_dir, reviewer_cli="pi"))
+
+    saved = runner.load_topic(topic_dir)
+    assert first_status == 1
+    assert (saved.next_turn, saved.reviewer.session_id) == ("plan", None)
+    assert agents.turns() == ["plan"]
+
+    queue_successful_cycle(agents, cycle_dir)
+    second_status = runner.main(["run", "--topic", "widget"])
+
+    assert second_status == 0
+    plan_requests = [req for req in agents.requests if req.handoff is not None and req.handoff["turn"] == "plan"]
+    assert len(plan_requests) == 2
+    assert "--session-id" in plan_requests[1].command
+
+
+@pytest.mark.parametrize(
+    ("cli", "scenario"),
+    [
+        ("claude", "expected ID without cwd"),
+        ("agent", "wrong ID then expected ID without cwd"),
+        ("claude", "wrong ID then complete matching init"),
+        ("codex", "blank thread ID"),
+        ("codex", "thread A then thread B"),
+        ("pi", "message_end without message"),
+        ("pi", "message_end with null message"),
+    ],
+)
+def test_invalid_native_evidence_cannot_advance(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+    cli: runner.CliName,
+    scenario: str,
+) -> None:
+    """Reject incomplete, conflicting or malformed native events before advancing."""
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    plan_writes = ((cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME, "Implement the widget.\n"),)
+
+    def build_records(command: list[str]) -> bytes:
+        eid = (
+            read_option_value(command, "--resume")
+            if "--resume" in command
+            else (read_option_value(command, "--session-id") if "--session-id" in command else "thread-a")
+        )
+        cwd = str(working_dir)
+        ok = {"type": "result", "subtype": "success", "is_error": False}
+        cases: dict[str, list[dict[str, object]]] = {
+            "expected ID without cwd": [{"type": "system", "subtype": "init", "session_id": eid}, ok],
+            "wrong ID then expected ID without cwd": [
+                {"type": "system", "subtype": "init", "session_id": "wrong-id", "cwd": cwd},
+                {"type": "system", "subtype": "init", "session_id": eid},
+                ok,
+            ],
+            "wrong ID then complete matching init": [
+                {"type": "system", "subtype": "init", "session_id": "wrong-id", "cwd": cwd},
+                {"type": "system", "subtype": "init", "session_id": eid, "cwd": cwd},
+                ok,
+            ],
+            "blank thread ID": [{"type": "thread.started", "thread_id": "   "}, {"type": "turn.completed"}],
+            "thread A then thread B": [
+                {"type": "thread.started", "thread_id": "thread-a"},
+                {"type": "thread.started", "thread_id": "thread-b"},
+                {"type": "turn.completed"},
+            ],
+            "message_end without message": [{"type": "session", "id": eid, "cwd": cwd}, {"type": "message_end"}],
+            "message_end with null message": [
+                {"type": "session", "id": eid, "cwd": cwd},
+                {"type": "message_end", "message": None},
+            ],
+        }
+        return "".join(json.dumps(item) + "\n" for item in cases[scenario]).encode("utf-8")
+
+    if cli == "agent":
+        agents.queue(AgentOutcome())
+    agents.queue(AgentOutcome(stdout=build_records, writes=plan_writes))
+    status = runner.main(build_run_arguments(working_dir, reviewer_cli=cli))
+    stderr = capfd.readouterr().err
+    assert status == 1 and "Traceback" not in stderr and cli in stderr and "reviewer" in stderr
+    saved = runner.load_topic(topic_dir)
+    assert saved.next_turn == "plan"
+    if cli != "agent":
+        assert saved.reviewer.session_id not in ("wrong-id", "thread-b", "   ")
+    assert agents.turns() == ["plan"]
 
 
 def arrange_turn_topic(
@@ -2295,14 +2903,17 @@ def arrange_turn_topic(
     next_turn: runner.Progress,
     **fields: object,
 ) -> runner.Topic:
+    reviewer_id = None if next_turn == "plan" else "rev-session"
+    needs_implementor = next_turn in ("review", "accepted", "rejected") or fields.get("feedback_cycle") is not None
+    implementor_id = "imp-session" if needs_implementor else None
     topic = runner.Topic(
         topic="widget",
         current_cycle=1,
         next_turn=next_turn,
         brief_cycle=1,
         working_dir=working_dir,
-        reviewer=runner.Role("claude", "model-r"),
-        implementor=runner.Role("claude", "model-i"),
+        reviewer=runner.Role("claude", "model-r", session_id=reviewer_id),
+        implementor=runner.Role("claude", "model-i", session_id=implementor_id),
     )
     topic = replace(topic, **fields)
     runner.save_topic(topic_dir, topic)
@@ -2361,9 +2972,7 @@ def test_invalid_implementation_transcript_fails(
 
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
-            runner.execute_turn(
-                topic_dir, runner.load_topic(topic_dir), False, session.invocation
-            )
+            runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
     assert str(attempt.transcript_path) in str(raised.value)
     assert agents.requests == []
@@ -2376,24 +2985,19 @@ IMPLEMENT_TRANSCRIPT = b'{"type": "arranged"}\n[1, 2]\n"text"\nnull\n'
 
 def arrange_review_cycle(topic_dir: Path, working_dir: Path) -> Path:
     cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(
-        cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md"
-    )
+    write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
     (cycle_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+    (cycle_dir / "implement-01.stderr.txt").write_bytes(b"")
     arrange_turn_topic(topic_dir, working_dir, "review", implementation_attempt=1)
     return cycle_dir
 
 
-def build_expected_evidence(
-    cycle_dir: Path, number: int, *, confirmed: bool, stderr: bool
-) -> dict[str, object]:
+def build_expected_evidence(cycle_dir: Path, number: int, *, confirmed: bool, stderr: bool) -> dict[str, object]:
     return {
         "number": number,
         "outcome": "confirmed" if confirmed else "unconfirmed",
         "transcript_path": str(cycle_dir / f"implement-{number:02d}.jsonl"),
-        "stderr_path": (
-            str(cycle_dir / f"implement-{number:02d}.stderr.txt") if stderr else None
-        ),
+        "stderr_path": (str(cycle_dir / f"implement-{number:02d}.stderr.txt") if stderr else None),
     }
 
 
@@ -2436,9 +3040,7 @@ def test_invalid_verdict_fails_naming_its_path(
 
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
-            runner.execute_turn(
-                topic_dir, runner.load_topic(topic_dir), False, session.invocation
-            )
+            runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
     assert str(verdict_path) in str(raised.value)
 
@@ -2463,9 +3065,7 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(
-        cycle_01_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md"
-    )
+    write_cycle_files(cycle_01_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
     cycle_02_dir = runner.derive_cycle_dir(topic_dir, 2)
     write_cycle_files(cycle_02_dir, "FEEDBACK.md", "verdict.json")
     (cycle_02_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
@@ -2494,9 +3094,7 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
     )
 
     with active_session() as session:
-        result = runner.execute_turn(
-            topic_dir, runner.load_topic(topic_dir), False, session.invocation
-        )
+        result = runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
     assert agents.requests[-1].handoff == {
         "turn": "review",
@@ -2546,15 +3144,11 @@ def test_implement_handoff_names_the_applicable_brief_after_a_newer_brief(
             "REVIEWER_PROMPT.md",
             "IMPLEMENTOR_PROMPT.md",
         )
-    arrange_turn_topic(
-        topic_dir, working_dir, "implement", current_cycle=3, brief_cycle=3
-    )
+    arrange_turn_topic(topic_dir, working_dir, "implement", current_cycle=3, brief_cycle=3)
     agents.queue(AgentOutcome())
 
     with active_session() as session:
-        result = runner.execute_turn(
-            topic_dir, runner.load_topic(topic_dir), False, session.invocation
-        )
+        result = runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
     cycle_03_dir = runner.derive_cycle_dir(topic_dir, 3)
     handoff = agents.requests[-1].handoff
@@ -2591,23 +3185,28 @@ def test_missing_or_blank_turn_input_fails_before_spawning(
     -> check_turn_inputs (real) -> require_non_blank_file (real: reject the input).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(
-        cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md"
-    )
-    omitted_path = cycle_dir / omitted_filename
+    current_cycle = 2 if feedback_cycle is not None else 1
+    cycle_dir = runner.derive_cycle_dir(topic_dir, current_cycle)
+    brief_dir = runner.derive_cycle_dir(topic_dir, 1)
+    write_cycle_files(brief_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
+    cycle_dir.mkdir(parents=True, exist_ok=True)
+    omitted_path = brief_dir / omitted_filename
     if input_state == "blank":
         omitted_path.write_text("  \n")
     else:
         omitted_path.unlink()
-    arrange_turn_topic(topic_dir, working_dir, next_turn, feedback_cycle=feedback_cycle)
+    arrange_turn_topic(
+        topic_dir,
+        working_dir,
+        next_turn,
+        current_cycle=current_cycle,
+        feedback_cycle=feedback_cycle,
+    )
     manifest_before = runner.derive_manifest_path(topic_dir).read_bytes()
 
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
-            runner.execute_turn(
-                topic_dir, runner.load_topic(topic_dir), False, session.invocation
-            )
+            runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
     assert str(omitted_path) in str(raised.value)
     assert agents.requests == []
@@ -2641,11 +3240,10 @@ def test_stale_outputs_alone_cannot_pass_a_retry(
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(
-        cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md"
-    )
+    write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
     if next_turn == "review":
         (cycle_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+        (cycle_dir / "implement-01.stderr.txt").write_bytes(b"")
     for stale_filename in stale_filenames:
         (cycle_dir / stale_filename).write_text('{"stale": true}\n')
     (cycle_dir / f"{next_turn}-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
@@ -2659,14 +3257,10 @@ def test_stale_outputs_alone_cannot_pass_a_retry(
 
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
-            runner.execute_turn(
-                topic_dir, runner.load_topic(topic_dir), False, session.invocation
-            )
+            runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
     assert (cycle_dir / f"{next_turn}-02.handoff.json").exists()
-    reported_paths = [
-        path for path in stale_filenames if str(cycle_dir / path) in str(raised.value)
-    ]
+    reported_paths = [path for path in stale_filenames if str(cycle_dir / path) in str(raised.value)]
     assert reported_paths == [stale_filenames[0]]
     for stale_filename in stale_filenames:
         assert not (cycle_dir / stale_filename).exists()
@@ -2692,19 +3286,90 @@ def test_feedback_is_required_for_both_verdicts(
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_dir = arrange_review_cycle(topic_dir, working_dir)
+    agents.queue(AgentOutcome(writes=((cycle_dir / "verdict.json", f'{{"verdict": "{verdict}"}}'),)))
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
+
+    assert str(cycle_dir / "FEEDBACK.md") in str(raised.value)
+
+
+@pytest.mark.parametrize("content", [b"", b" \t\n", "\u00a0\u2003".encode("utf-8"), b"\xff"])
+def test_unreadable_feedback_cannot_accept(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+    content: bytes,
+) -> None:
+    """Reject blank, Unicode-whitespace or invalid-UTF-8 feedback before accepting."""
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dir = arrange_review_cycle(topic_dir, working_dir)
+    feedback_path = cycle_dir / runner.FEEDBACK_FILENAME
     agents.queue(
         AgentOutcome(
-            writes=((cycle_dir / "verdict.json", f'{{"verdict": "{verdict}"}}'),)
+            writes=(
+                (feedback_path, content),
+                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "accept"}'),
+            )
         )
     )
 
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
-            runner.execute_turn(
-                topic_dir, runner.load_topic(topic_dir), False, session.invocation
-            )
+            runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
-    assert str(cycle_dir / "FEEDBACK.md") in str(raised.value)
+    assert str(feedback_path) in str(raised.value)
+    assert runner.load_topic(topic_dir).next_turn == "review"
+
+
+def test_review_requires_confirmed_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Refuse to start review when the confirmed implementation stderr file is missing."""
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    cycle_dir = arrange_review_cycle(topic_dir, working_dir)
+    confirmed_stderr_path = runner.Attempt(cycle_dir, "implement", 1).stderr_path
+    confirmed_stderr_path.unlink()
+    before = snapshot_files(topic_dir)
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
+
+    assert str(confirmed_stderr_path) in str(raised.value)
+    assert snapshot_files(topic_dir) == before
+    assert not agents.requests
+
+
+def test_validate_jsonl_scales_with_record_size_not_transcript_size(
+    tmp_path: Path,
+) -> None:
+    """Validate JSONL incrementally so peak memory does not scale with line count."""
+    record_line = json.dumps({"payload": "a" * 512}) + "\n"
+    peaks: list[int] = []
+    for line_count in (200, 4000):
+        transcript_path = tmp_path / f"transcript-{line_count}.jsonl"
+        with transcript_path.open("w", encoding="utf-8") as handle:
+            for _ in range(line_count):
+                handle.write(record_line)
+        tracemalloc.start()
+        try:
+            runner.validate_jsonl(transcript_path)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        peaks.append(peak)
+
+    assert peaks[1] < peaks[0] * 4
+
+    bad_path = tmp_path / "transcript-4000.jsonl"
+    with bad_path.open("a", encoding="utf-8") as handle:
+        handle.write("{not valid\n")
+    with pytest.raises(runner.RunnerError, match=str(bad_path)):
+        runner.validate_jsonl(bad_path)
 
 
 def test_native_failure_fails_even_when_outputs_are_valid(
@@ -2730,9 +3395,7 @@ def test_native_failure_fails_even_when_outputs_are_valid(
 
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
-            runner.execute_turn(
-                topic_dir, runner.load_topic(topic_dir), False, session.invocation
-            )
+            runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
     assert "completion failed" in str(raised.value)
     runner.validate_jsonl(cycle_dir / "implement-01.jsonl")
@@ -2757,24 +3420,14 @@ def test_plan_handoff_asks_only_for_the_implementor_prompt(
     cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
     write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md")
     arrange_turn_topic(topic_dir, working_dir, "plan")
-    agents.queue(
-        AgentOutcome(
-            writes=((cycle_dir / "IMPLEMENTOR_PROMPT.md", "Implement the fix.\n"),)
-        )
-    )
+    agents.queue(AgentOutcome(writes=((cycle_dir / "IMPLEMENTOR_PROMPT.md", "Implement the fix.\n"),)))
 
     with active_session() as session:
-        result = runner.execute_turn(
-            topic_dir, runner.load_topic(topic_dir), False, session.invocation
-        )
+        result = runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
     handoff = agents.requests[-1].handoff
-    assert handoff["read_paths"] == {
-        "reviewer_prompt_path": str(cycle_dir / "REVIEWER_PROMPT.md")
-    }
-    assert handoff["write_paths"] == {
-        "implementor_prompt_path": str(cycle_dir / "IMPLEMENTOR_PROMPT.md")
-    }
+    assert handoff["read_paths"] == {"reviewer_prompt_path": str(cycle_dir / "REVIEWER_PROMPT.md")}
+    assert handoff["write_paths"] == {"implementor_prompt_path": str(cycle_dir / "IMPLEMENTOR_PROMPT.md")}
     assert handoff["implementation_attempts"] == []
     assert result.verdict is None
     assert (cycle_dir / "IMPLEMENTOR_PROMPT.md").read_text() == "Implement the fix.\n"
@@ -2822,9 +3475,7 @@ def build_run_arguments(
     return arguments
 
 
-def queue_successful_continuation(
-    agents: ExternalAgents, cycle_dir: Path, verdict: str = "accept"
-) -> None:
+def queue_successful_continuation(agents: ExternalAgents, cycle_dir: Path, verdict: str = "accept") -> None:
     agents.queue(
         AgentOutcome(),
         AgentOutcome(
@@ -2836,9 +3487,7 @@ def queue_successful_continuation(
     )
 
 
-def queue_successful_cycle(
-    agents: ExternalAgents, cycle_dir: Path, verdict: str = "accept"
-) -> None:
+def queue_successful_cycle(agents: ExternalAgents, cycle_dir: Path, verdict: str = "accept") -> None:
     agents.queue(
         AgentOutcome(
             writes=(
@@ -2852,13 +3501,8 @@ def queue_successful_cycle(
     queue_successful_continuation(agents, cycle_dir, verdict)
 
 
-def queue_cycles(
-    agents: ExternalAgents, topic_dir: Path, decisions: list[str]
-) -> list[Path]:
-    cycle_dirs = [
-        runner.derive_cycle_dir(topic_dir, number)
-        for number in range(1, len(decisions) + 1)
-    ]
+def queue_cycles(agents: ExternalAgents, topic_dir: Path, decisions: list[str]) -> list[Path]:
+    cycle_dirs = [runner.derive_cycle_dir(topic_dir, number) for number in range(1, len(decisions) + 1)]
     queue_successful_cycle(agents, cycle_dirs[0], verdict=decisions[0])
     for cycle_dir, decision in zip(cycle_dirs[1:], decisions[1:]):
         queue_successful_continuation(agents, cycle_dir, verdict=decision)
@@ -2869,8 +3513,7 @@ def snapshot_attempt_files(cycle_dir: Path) -> dict[str, bytes]:
     return {
         file_path.name: file_path.read_bytes()
         for file_path in cycle_dir.iterdir()
-        if file_path.is_file()
-        and file_path.name.startswith(("plan-", "implement-", "review-"))
+        if file_path.is_file() and file_path.name.startswith(("plan-", "implement-", "review-"))
     }
 
 
@@ -2892,9 +3535,7 @@ def assert_cycle_artefacts_complete(cycle_dir: Path) -> None:
     assert (cycle_dir / runner.VERDICT_FILENAME).is_file()
 
 
-def find_requests_with_turn(
-    agents: ExternalAgents, turn: str, cycle: int | None = None
-) -> list[AgentRequest]:
+def find_requests_with_turn(agents: ExternalAgents, turn: str, cycle: int | None = None) -> list[AgentRequest]:
     return [
         request
         for request in agents.requests
@@ -2904,9 +3545,7 @@ def find_requests_with_turn(
     ]
 
 
-def find_request_with_turn(
-    agents: ExternalAgents, turn: str, cycle: int | None = None
-) -> AgentRequest:
+def find_request_with_turn(agents: ExternalAgents, turn: str, cycle: int | None = None) -> AgentRequest:
     return find_requests_with_turn(agents, turn, cycle)[0]
 
 
@@ -3010,14 +3649,10 @@ def test_first_use_refusals_pin_nothing_and_a_corrected_command_succeeds(
         case "blank model":
             arguments = build_run_arguments(working_dir, reviewer_model="   ")
         case "reviewer pi bypass":
-            arguments = build_run_arguments(
-                working_dir, reviewer_cli="pi", reviewer_bypass=True
-            )
+            arguments = build_run_arguments(working_dir, reviewer_cli="pi", reviewer_bypass=True)
             corrected_arguments = build_run_arguments(working_dir, reviewer_cli="pi")
         case "implementor pi bypass":
-            arguments = build_run_arguments(
-                working_dir, implementor_cli="pi", implementor_bypass=True
-            )
+            arguments = build_run_arguments(working_dir, implementor_cli="pi", implementor_bypass=True)
             corrected_arguments = build_run_arguments(working_dir, implementor_cli="pi")
     agents = ExternalAgents(monkeypatch, topic_dir)
 
@@ -3096,9 +3731,7 @@ def test_first_launch_pins_configuration_and_a_bare_rerun_resumes_it(
     assert "bypass" not in manifest_text.lower()
 
     requests_before_refusal = len(agents.requests)
-    refused_status = runner.main(
-        build_run_arguments(working_dir, reviewer_model="another-model")
-    )
+    refused_status = runner.main(build_run_arguments(working_dir, reviewer_model="another-model"))
 
     refused_stderr = capfd.readouterr().err
     assert refused_status == 1
@@ -3117,10 +3750,7 @@ def test_first_launch_pins_configuration_and_a_bare_rerun_resumes_it(
         assert "bypassPermissions" not in request.command
     retry_plan_request = agents.requests[requests_before_refusal]
     assert read_option_value(retry_plan_request.command, "--model") == "review-model"
-    assert (
-        read_option_value(retry_plan_request.command, "--resume")
-        == loaded_topic.reviewer.session_id
-    )
+    assert read_option_value(retry_plan_request.command, "--resume") == loaded_topic.reviewer.session_id
     assert "bypass" not in manifest_path.read_text().lower()
 
 
@@ -3205,9 +3835,7 @@ def test_restart_repeats_only_unconfirmed_work(
     established_session_id = getattr(loaded_topic, role_name).session_id
     assert established_session_id is not None
     retry_request = agents.requests[first_request_count]
-    assert (
-        read_option_value(retry_request.command, "--resume") == established_session_id
-    )
+    assert read_option_value(retry_request.command, "--resume") == established_session_id
     assert "--session-id" not in retry_request.command
 
 
@@ -3368,9 +3996,7 @@ def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
 
         def hold_fifo_and_signal() -> None:
             with fifo_path.open("wb") as fifo_file:
-                session_id = read_option_value(
-                    agents.requests[-1].command, "--session-id"
-                )
+                session_id = read_option_value(agents.requests[-1].command, "--session-id")
                 identity = native_records("claude", session_id, working_dir, "absent")
                 fifo_file.write(identity)
                 fifo_file.flush()
@@ -3386,9 +4012,7 @@ def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
 
     helper = BackgroundThread(hold_fifo_and_signal)
     try:
-        first_status = runner.main(
-            build_run_arguments(working_dir, reviewer_cli="agent")
-        )
+        first_status = runner.main(build_run_arguments(working_dir, reviewer_cli="agent"))
     finally:
         if stdout_capture is not None:
             stdout_capture.restore()
@@ -3414,16 +4038,12 @@ def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
         queue_successful_cycle(agents, cycle_dir)
         second_status = runner.main(["run", "--topic", "widget"])
         assert second_status == 0
-        create_chat_requests = [
-            request for request in agents.requests if request.handoff is None
-        ]
+        create_chat_requests = [request for request in agents.requests if request.handoff is None]
         assert len(create_chat_requests) == 2
         assert agents.turns() == ["plan", "implement", "review"]
     else:
         implement_request = find_request_with_turn(agents, "implement")
-        reserved_session_id = read_option_value(
-            implement_request.command, "--session-id"
-        )
+        reserved_session_id = read_option_value(implement_request.command, "--session-id")
         assert loaded_topic.next_turn == "implement"
         assert loaded_topic.implementor.session_id == reserved_session_id
         assert (cycle_dir / "implement-01.jsonl").read_bytes() == native_records(
@@ -3516,6 +4136,72 @@ def test_cancellation_between_turns_keeps_the_confirmed_turn(
     assert not (topic_dir / "cycle-02").exists()
 
 
+def test_cancellation_during_progress_save_keeps_confirmed_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Honour a signal arriving during progress save without starting the next turn.
+
+    Relevant call order:
+    test
+    -> save_topic (wrapped: send SIGTERM after the real save records review)
+    -> ExternalAgents (substituted for spawn_process: replay plan and implement)
+    -> main (real: saves review, honours SIGTERM before launching review)
+    -> main with a bare rerun (real: starts at review and accepts).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    real_save_topic = runner.save_topic
+
+    def signal_on_review_save(saved_topic_dir: Path, topic: runner.Topic) -> None:
+        real_save_topic(saved_topic_dir, topic)
+        if topic.next_turn == "review":
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(runner, "save_topic", signal_on_review_save)
+    agents.queue(
+        AgentOutcome(
+            writes=(
+                (
+                    cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME,
+                    "Implement the widget.\n",
+                ),
+            )
+        ),
+        AgentOutcome(),
+    )
+
+    first_status = runner.main(build_run_arguments(working_dir))
+
+    first_stderr = capfd.readouterr().err
+    assert first_status == 1
+    assert "cancelled by SIGTERM" in first_stderr
+    loaded_topic = runner.load_topic(topic_dir)
+    assert loaded_topic.next_turn == "review"
+    assert loaded_topic.implementation_attempt == 1
+    assert not runner.Attempt(cycle_dir, "review", 1).transcript_path.exists()
+    assert agents.turns() == ["plan", "implement"]
+
+    monkeypatch.setattr(runner, "save_topic", real_save_topic)
+    agents.queue(
+        AgentOutcome(
+            writes=(
+                (cycle_dir / runner.FEEDBACK_FILENAME, "The checks pass.\n"),
+                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "accept"}'),
+            )
+        )
+    )
+    second_status = runner.main(["run", "--topic", "widget"])
+
+    assert second_status == 0
+    assert agents.turns() == ["plan", "implement", "review"]
+
+
 @pytest.mark.parametrize("disconnected", ["stdout", "stderr", "both"])
 def test_disconnected_readers_do_not_change_an_accepted_run(
     monkeypatch: pytest.MonkeyPatch,
@@ -3540,22 +4226,14 @@ def test_disconnected_readers_do_not_change_an_accepted_run(
     agents = ExternalAgents(monkeypatch, topic_dir)
     agents.queue(AgentOutcome())
     queue_successful_cycle(agents, cycle_dir)
-    stdout_wrapper, stdout_read_fd = arrange_text_pipe(
-        disconnected in ("stdout", "both")
-    )
-    stderr_wrapper, stderr_read_fd = arrange_text_pipe(
-        disconnected in ("stderr", "both")
-    )
+    stdout_wrapper, stdout_read_fd = arrange_text_pipe(disconnected in ("stdout", "both"))
+    stderr_wrapper, stderr_read_fd = arrange_text_pipe(disconnected in ("stderr", "both"))
     original_stdout = sys.stdout
     original_stderr = sys.stderr
     sys.stdout = stdout_wrapper
     sys.stderr = stderr_wrapper
     try:
-        status = runner.main(
-            build_run_arguments(
-                working_dir, reviewer_cli="agent", implementor_cli="codex"
-            )
-        )
+        status = runner.main(build_run_arguments(working_dir, reviewer_cli="agent", implementor_cli="codex"))
     finally:
         sys.stdout = original_stdout
         sys.stderr = original_stderr
@@ -3569,15 +4247,11 @@ def test_disconnected_readers_do_not_change_an_accepted_run(
     feedback_path = cycle_dir / runner.FEEDBACK_FILENAME
     if disconnected == "stderr":
         expected_stdout = b"".join(
-            runner.Attempt(cycle_dir, turn, 1).transcript_path.read_bytes()
-            for turn in ("plan", "implement", "review")
+            runner.Attempt(cycle_dir, turn, 1).transcript_path.read_bytes() for turn in ("plan", "implement", "review")
         )
         assert captured_stdout == expected_stdout
     if disconnected == "stdout":
-        assert (
-            f"accepted: topic widget cycle 01 feedback {feedback_path}"
-            in captured_stderr.decode()
-        )
+        assert f"accepted: topic widget cycle 01 feedback {feedback_path}" in captured_stderr.decode()
         assert feedback_path.is_file()
 
 
@@ -3666,25 +4340,17 @@ def test_review_outcome_and_remaining_budget(
     assert agents.turns() == expected_turns
     assert sorted(path.name for path in topic_dir.glob("cycle-*")) == cycle_names
     assert len(agents.requests) == len(expected_turns)
-    assert [
-        json.loads((cycle_dir / runner.VERDICT_FILENAME).read_text())
-        for cycle_dir in cycle_dirs
-    ] == [{"verdict": decision} for decision in decisions]
-    assert all(
-        (cycle_dir / runner.FEEDBACK_FILENAME).read_text().strip()
-        for cycle_dir in cycle_dirs
-    )
+    assert [json.loads((cycle_dir / runner.VERDICT_FILENAME).read_text()) for cycle_dir in cycle_dirs] == [
+        {"verdict": decision} for decision in decisions
+    ]
+    assert all((cycle_dir / runner.FEEDBACK_FILENAME).read_text().strip() for cycle_dir in cycle_dirs)
     last_feedback_path = cycle_dirs[-1] / runner.FEEDBACK_FILENAME
     if expected_status == 0:
-        assert (
-            f"accepted: topic widget cycle {len(cycle_dirs):02d} "
-            f"feedback {last_feedback_path}" in stderr
-        )
+        assert f"accepted: topic widget cycle {len(cycle_dirs):02d} feedback {last_feedback_path}" in stderr
     else:
         assert stderr.splitlines()[-2:] == [
             f"rejected: topic widget cycle {len(cycle_dirs):02d} feedback {last_feedback_path}",
-            f"budget of {budget} cycles exhausted: topic widget last cycle "
-            f"{len(cycle_dirs):02d} rejected, feedback {last_feedback_path}",
+            f"budget of {budget} cycles exhausted: topic widget last cycle {len(cycle_dirs):02d} rejected, feedback {last_feedback_path}",
         ]
 
 
@@ -3752,9 +4418,7 @@ def test_rejected_work_survives_interrupted_continuation(
     loaded_topic = runner.load_topic(topic_dir)
     assert loaded_topic.next_turn == "accepted"
     assert loaded_topic.reviewer.session_id == interrupted_topic.reviewer.session_id
-    assert (
-        loaded_topic.implementor.session_id == interrupted_topic.implementor.session_id
-    )
+    assert loaded_topic.implementor.session_id == interrupted_topic.implementor.session_id
 
 
 def test_unrecorded_next_directory_leaves_the_confirmed_rejection_untouched(
@@ -3845,9 +4509,7 @@ def test_recorded_continuation_with_missing_directory_resumes_from_confirmed_rej
     assert status == 0
     assert agents.turns()[-2:] == ["implement", "review"]
     implement_request = find_request_with_turn(agents, "implement", cycle=2)
-    assert implement_request.handoff["read_paths"]["instructions_path"] == str(
-        cycle_01_feedback_path
-    )
+    assert implement_request.handoff["read_paths"]["instructions_path"] == str(cycle_01_feedback_path)
     assert sorted(path.name for path in topic_dir.glob("cycle-*")) == [
         "cycle-01",
         "cycle-02",
@@ -3888,15 +4550,10 @@ def test_default_budget_stops_after_five_rejections_and_a_fresh_run_resumes(
     last_feedback_path = cycle_dirs[-1] / runner.FEEDBACK_FILENAME
     assert first_status == 1
     assert first_stderr.splitlines()[-1] == (
-        f"budget of 5 cycles exhausted: topic widget last cycle 05 rejected, "
-        f"feedback {last_feedback_path}"
+        f"budget of 5 cycles exhausted: topic widget last cycle 05 rejected, feedback {last_feedback_path}"
     )
-    assert (
-        agents.turns() == ["plan", "implement", "review"] + ["implement", "review"] * 4
-    )
-    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == [
-        f"cycle-{number:02d}" for number in range(1, 6)
-    ]
+    assert agents.turns() == ["plan", "implement", "review"] + ["implement", "review"] * 4
+    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == [f"cycle-{number:02d}" for number in range(1, 6)]
     exhausted_topic = runner.load_topic(topic_dir)
     assert (exhausted_topic.current_cycle, exhausted_topic.next_turn) == (5, "rejected")
     cycle_06_dir = runner.derive_cycle_dir(topic_dir, 6)
@@ -3913,9 +4570,7 @@ def test_default_budget_stops_after_five_rejections_and_a_fresh_run_resumes(
     resumed_topic = runner.load_topic(topic_dir)
     assert resumed_topic.current_cycle == 6
     assert resumed_topic.reviewer.session_id == exhausted_topic.reviewer.session_id
-    assert (
-        resumed_topic.implementor.session_id == exhausted_topic.implementor.session_id
-    )
+    assert resumed_topic.implementor.session_id == exhausted_topic.implementor.session_id
 
 
 def test_bare_rerun_after_acceptance_refuses_and_names_the_feedback(
@@ -4044,12 +4699,9 @@ def test_prepare_after_a_finished_or_abandoned_cycle_plans_anew_in_the_same_sess
     capfd.readouterr()
     finished_topic = runner.load_topic(topic_dir)
     earlier_cycle_dirs = [
-        runner.derive_cycle_dir(topic_dir, number)
-        for number in range(1, finished_topic.current_cycle + 1)
+        runner.derive_cycle_dir(topic_dir, number) for number in range(1, finished_topic.current_cycle + 1)
     ]
-    earlier_snapshots = {
-        cycle_dir: snapshot_files(cycle_dir) for cycle_dir in earlier_cycle_dirs
-    }
+    earlier_snapshots = {cycle_dir: snapshot_files(cycle_dir) for cycle_dir in earlier_cycle_dirs}
 
     assert runner.main(["prepare", "--topic", "widget", *prepare_arguments]) == 0
     capfd.readouterr()
@@ -4063,9 +4715,7 @@ def test_prepare_after_a_finished_or_abandoned_cycle_plans_anew_in_the_same_sess
     assert prepared_topic.brief_cycle == new_cycle_number
     assert prepared_topic.feedback_cycle is None
     assert prepared_topic.reviewer.session_id == finished_topic.reviewer.session_id
-    assert (
-        prepared_topic.implementor.session_id == finished_topic.implementor.session_id
-    )
+    assert prepared_topic.implementor.session_id == finished_topic.implementor.session_id
     second_brief_path.write_text("# The new brief\n")
     queue_successful_cycle(agents, new_cycle_dir)
 
@@ -4074,23 +4724,13 @@ def test_prepare_after_a_finished_or_abandoned_cycle_plans_anew_in_the_same_sess
     assert second_status == 0
     assert agents.turns()[-3:] == ["plan", "implement", "review"]
     plan_request = find_request_with_turn(agents, "plan", cycle=new_cycle_number)
-    implement_request = find_request_with_turn(
-        agents, "implement", cycle=new_cycle_number
-    )
-    assert plan_request.handoff["read_paths"] == {
-        "reviewer_prompt_path": str(second_brief_path)
-    }
+    implement_request = find_request_with_turn(agents, "implement", cycle=new_cycle_number)
+    assert plan_request.handoff["read_paths"] == {"reviewer_prompt_path": str(second_brief_path)}
     assert implement_request.handoff["read_paths"]["instructions_path"] == str(
         new_cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
     )
-    assert (
-        read_option_value(plan_request.command, "--resume")
-        == finished_topic.reviewer.session_id
-    )
-    assert (
-        read_option_value(implement_request.command, "--resume")
-        == finished_topic.implementor.session_id
-    )
+    assert read_option_value(plan_request.command, "--resume") == finished_topic.reviewer.session_id
+    assert read_option_value(implement_request.command, "--resume") == finished_topic.implementor.session_id
 
 
 def test_prepared_cycle_without_a_brief_refuses_before_spawning(
@@ -4169,6 +4809,96 @@ def test_run_and_prepare_refuse_while_the_topic_lock_is_held(
     assert agents.turns() == ["plan", "implement", "review"]
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["run"],
+        ["unknown"],
+        ["prepare", "--topic"],
+        ["run", "--topic", "widget", "--unknown"],
+    ],
+)
+def test_usage_error_is_one_diagnostic(root_dir: Path, arguments: list[str]) -> None:
+    """Report every CLI usage error as exit 1 with one bounded stderr line."""
+    environment = os.environ.copy()
+    environment["AGENTS_REPO_ROOT"] = str(root_dir)
+    result = invoke(RUNNER_PATH, environment, *arguments)
+    assert result.returncode == 1 and result.stdout == ""
+    assert len(result.stderr.splitlines()) == 1
+    assert "Traceback" not in result.stderr
+
+
+def test_huge_max_cycles_is_rejected_cleanly(monkeypatch: pytest.MonkeyPatch, root_dir: Path) -> None:
+    """Reject --max-cycles exceeding Python's integer conversion limit as exit 1."""
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not limit:
+        pytest.skip("Integer string digit limit is disabled")
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    create_prepared_topic(root_dir)
+    environment = {**os.environ, "AGENTS_REPO_ROOT": str(root_dir)}
+    huge = "9" * (limit + 10)
+    result = invoke(RUNNER_PATH, environment, "run", "--topic", "widget", "--max-cycles", huge)
+    assert result.returncode == 1 and result.stdout == ""
+    assert len(result.stderr.splitlines()) == 1
+    assert "--max-cycles" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_deeply_nested_json_is_rejected_cleanly(tmp_path: Path) -> None:
+    """Reject deeply nested JSON in manifest, transcript and verdict without traceback."""
+    nested = b"[" * 20000 + b"]" * 20000
+    topic_dir = tmp_path / "widget"
+    topic_dir.mkdir()
+    manifest_path = runner.derive_manifest_path(topic_dir)
+    manifest_path.write_bytes(nested)
+    with pytest.raises(runner.RunnerError, match=str(manifest_path)):
+        runner.load_topic(topic_dir)
+
+    transcript_path = tmp_path / "implement-01.jsonl"
+    transcript_path.write_bytes(nested + b"\n")
+    with pytest.raises(runner.RunnerError, match=str(transcript_path)):
+        runner.validate_jsonl(transcript_path)
+
+    verdict_path = tmp_path / "verdict.json"
+    verdict_path.write_bytes(nested)
+    with pytest.raises(runner.RunnerError, match=str(verdict_path)):
+        runner.read_verdict(verdict_path)
+
+
+def test_prepare_new_brief_ignores_unreadable_terminal_cycle(
+    invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
+    root_dir: Path,
+) -> None:
+    """Preparing a new brief from a terminal cycle must not scan that cycle directory."""
+    topic_dir = root_dir / ".cycles" / "widget"
+    topic_dir.mkdir(parents=True)
+    working_dir = root_dir / "work tree"
+    working_dir.mkdir()
+    cycle_one_dir = topic_dir / "cycle-01"
+    cycle_one_dir.mkdir()
+    runner.save_topic(
+        topic_dir,
+        runner.Topic(
+            topic="widget",
+            current_cycle=1,
+            next_turn="accepted",
+            brief_cycle=1,
+            implementation_attempt=1,
+            working_dir=working_dir,
+            reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
+            implementor=runner.Role("codex", "model-i", session_id="imp-1"),
+        ),
+    )
+    original_mode = cycle_one_dir.stat().st_mode
+    cycle_one_dir.chmod(0)
+    try:
+        result = invoke_prepare("widget")
+        assert result.returncode == 0
+        assert Path(result.stdout.strip()) == topic_dir / "cycle-02"
+    finally:
+        cycle_one_dir.chmod(original_mode)
+
+
 def test_installed_skill_link_runs_its_companion(root_dir: Path) -> None:
     """Install the real skill link and drive its companion through the linked path."""
     repository_root_dir = Path(__file__).resolve().parents[1]
@@ -4197,9 +4927,7 @@ def test_installed_skill_link_runs_its_companion(root_dir: Path) -> None:
     assert installation.returncode == 0
     assert linked_dir.is_symlink()
     assert linked_dir.resolve() == SKILL_DIR
-    assert (
-        front_matter_name(linked_dir / "SKILL.md") == "run-implementor-reviewer-cycle"
-    )
+    assert front_matter_name(linked_dir / "SKILL.md") == "run-implementor-reviewer-cycle"
 
     environment = os.environ.copy()
     environment["AGENTS_REPO_ROOT"] = str(root_dir)
@@ -4207,13 +4935,9 @@ def test_installed_skill_link_runs_its_companion(root_dir: Path) -> None:
 
     prepare_help = invoke(linked_runner_path, environment, "prepare", "--help")
     run_help = invoke(linked_runner_path, environment, "run", "--help")
-    prepared = invoke(
-        linked_runner_path, environment, "prepare", "--topic", "widget-fix"
-    )
+    prepared = invoke(linked_runner_path, environment, "prepare", "--topic", "widget-fix")
 
     assert prepare_help.returncode == 0
     assert run_help.returncode == 0
     assert prepared.returncode == 0
-    assert Path(prepared.stdout.strip()) == (
-        root_dir / ".cycles" / "widget-fix" / "cycle-01"
-    )
+    assert Path(prepared.stdout.strip()) == (root_dir / ".cycles" / "widget-fix" / "cycle-01")
