@@ -410,7 +410,7 @@ def test_prepare_records_the_first_cycle_and_prints_only_its_absolute_directory(
         topic="widget-2",
         current_cycle=1,
         next_turn="plan",
-        brief_cycle=1,
+        specifications_cycle=1,
     )
 
 
@@ -421,9 +421,9 @@ def test_prepare_reissues_unused_cycle_and_refuses_started_work_until_abandoned(
     first = invoke_prepare("widget-2")
     topic_dir = root_dir / ".cycles" / "widget-2"
     cycle_dir = topic_dir / "cycle-01"
-    brief_path = cycle_dir / "REVIEWER_PROMPT.md"
+    specifications_path = cycle_dir / "SPECIFICATIONS.md"
     original = "# Review this widget\n"
-    brief_path.write_text(original)
+    specifications_path.write_text(original)
     (cycle_dir / "plan-notes").mkdir()
 
     reissued = invoke_prepare("widget-2")
@@ -438,19 +438,19 @@ def test_prepare_reissues_unused_cycle_and_refuses_started_work_until_abandoned(
         topic="widget-2",
         current_cycle=1,
         next_turn="plan",
-        brief_cycle=1,
+        specifications_cycle=1,
     )
 
     replacement = invoke_prepare("widget-2", "--abandon-incomplete-cycle")
 
     assert replacement.returncode == 0
     assert Path(replacement.stdout.strip()) == topic_dir / "cycle-02"
-    assert brief_path.read_text() == original
+    assert specifications_path.read_text() == original
     assert runner.load_topic(topic_dir) == runner.Topic(
         topic="widget-2",
         current_cycle=2,
         next_turn="plan",
-        brief_cycle=2,
+        specifications_cycle=2,
     )
 
 
@@ -470,7 +470,7 @@ def test_prepare_protects_a_started_cycle_without_plan_attempts(
         topic="widget",
         current_cycle=1,
         next_turn=next_turn,
-        brief_cycle=1,
+        specifications_cycle=1,
         feedback_cycle=None,
         implementation_attempt=2 if next_turn == "review" else None,
         working_dir=working_dir,
@@ -494,7 +494,7 @@ def test_prepare_protects_a_started_cycle_without_plan_attempts(
         topic="widget",
         current_cycle=2,
         next_turn="plan",
-        brief_cycle=2,
+        specifications_cycle=2,
         working_dir=working_dir,
         reviewer=reviewer,
         implementor=implementor,
@@ -515,20 +515,20 @@ def test_prepare_completes_an_interrupted_preparation(
             topic="widget",
             current_cycle=1,
             next_turn="plan",
-            brief_cycle=1,
+            specifications_cycle=1,
         )
         expected_cycle_dir = topic_dir / "cycle-01"
     else:
         abandoned_cycle_dir = topic_dir / "cycle-01"
         abandoned_cycle_dir.mkdir()
-        (abandoned_cycle_dir / "REVIEWER_PROMPT.md").write_text("# Earlier brief\n")
+        (abandoned_cycle_dir / "SPECIFICATIONS.md").write_text("# Earlier brief\n")
         (abandoned_cycle_dir / "plan-01.jsonl").write_bytes(b"")
         abandoned_snapshot = snapshot_files(abandoned_cycle_dir)
         recorded_topic = runner.Topic(
             topic="widget",
             current_cycle=2,
             next_turn="plan",
-            brief_cycle=2,
+            specifications_cycle=2,
         )
         expected_cycle_dir = topic_dir / "cycle-02"
     runner.save_topic(topic_dir, recorded_topic)
@@ -557,7 +557,7 @@ def test_prepare_refuses_an_unrecorded_next_directory_without_recording(
         topic="widget",
         current_cycle=1,
         next_turn="accepted",
-        brief_cycle=1,
+        specifications_cycle=1,
         implementation_attempt=1,
         working_dir=working_dir,
         reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
@@ -593,7 +593,7 @@ def test_prepare_reports_an_obstructed_recorded_cycle(
         topic="widget",
         current_cycle=1,
         next_turn="plan",
-        brief_cycle=1,
+        specifications_cycle=1,
     )
     runner.save_topic(topic_dir, recorded_topic)
     cycle_path = topic_dir / "cycle-01"
@@ -655,24 +655,24 @@ def test_prepare_preserves_an_earlier_brief_when_a_temporary_name_is_occupied(
         topic="widget",
         current_cycle=1,
         next_turn="accepted",
-        brief_cycle=1,
+        specifications_cycle=1,
         implementation_attempt=1,
         working_dir=working_dir,
         reviewer=reviewer,
         implementor=implementor,
     )
     runner.save_topic(topic_dir, accepted_topic)
-    brief_path = topic_dir / "cycle-01" / "REVIEWER_PROMPT.md"
-    brief_path.parent.mkdir()
-    brief_path.write_text("keep")
+    specifications_path = topic_dir / "cycle-01" / "SPECIFICATIONS.md"
+    specifications_path.parent.mkdir()
+    specifications_path.write_text("keep")
     occupied_path = topic_dir / "topic.json.tmp"
-    occupied_path.symlink_to(brief_path)
+    occupied_path.symlink_to(specifications_path)
 
     result = invoke_prepare("widget")
 
     assert result.returncode == 0
     assert Path(result.stdout.strip()) == topic_dir / "cycle-02"
-    assert brief_path.read_text() == "keep"
+    assert specifications_path.read_text() == "keep"
     assert occupied_path.is_symlink()
     manifest_path = topic_dir / "topic.json"
     assert manifest_path.is_file() and not manifest_path.is_symlink()
@@ -680,7 +680,7 @@ def test_prepare_preserves_an_earlier_brief_when_a_temporary_name_is_occupied(
         topic="widget",
         current_cycle=2,
         next_turn="plan",
-        brief_cycle=2,
+        specifications_cycle=2,
         working_dir=working_dir,
         reviewer=reviewer,
         implementor=implementor,
@@ -771,7 +771,7 @@ def test_prepare_reports_invalid_manifest_values(
     ("field", "bad_value"),
     [
         ("topic", "different"),
-        ("brief_cycle", 1),
+        ("specifications_cycle", 1),
         ("feedback_cycle", 1),
         ("working_dir", "relative"),
         ("reviewer", None),
@@ -797,12 +797,12 @@ def test_invalid_new_plan_preserves_history(
     sentinel_path.write_text("earlier plan sentinel\n")
     cycle_two_dir = runner.derive_cycle_dir(topic_dir, 2)
     cycle_two_dir.mkdir()
-    (cycle_two_dir / runner.REVIEWER_PROMPT_FILENAME).write_text("second brief\n")
+    (cycle_two_dir / runner.SPECIFICATIONS_FILENAME).write_text("second brief\n")
     valid_topic = runner.Topic(
         topic="widget",
         current_cycle=2,
         next_turn="plan",
-        brief_cycle=2,
+        specifications_cycle=2,
         working_dir=working_dir,
         reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
         implementor=runner.Role("claude", "model-i", session_id="imp-1"),
@@ -888,7 +888,7 @@ def test_prepare_advances_from_both_terminal_states(
         topic="widget",
         current_cycle=2,
         next_turn=verdict,
-        brief_cycle=2,
+        specifications_cycle=2,
         feedback_cycle=None,
         implementation_attempt=1,
         working_dir=working_dir,
@@ -905,7 +905,7 @@ def test_prepare_advances_from_both_terminal_states(
         topic="widget",
         current_cycle=3,
         next_turn="plan",
-        brief_cycle=3,
+        specifications_cycle=3,
         working_dir=working_dir,
         reviewer=reviewer,
         implementor=implementor,
@@ -926,7 +926,7 @@ def test_prepare_numbers_past_ninety_nine(
             topic="widget",
             current_cycle=99,
             next_turn="accepted",
-            brief_cycle=99,
+            specifications_cycle=99,
             implementation_attempt=1,
             working_dir=working_dir,
             reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
@@ -942,7 +942,7 @@ def test_prepare_numbers_past_ninety_nine(
     reloaded_topic = runner.load_topic(topic_dir)
     assert reloaded_topic is not None
     assert reloaded_topic.current_cycle == 100
-    assert reloaded_topic.brief_cycle == 100
+    assert reloaded_topic.specifications_cycle == 100
 
 
 def test_prepare_honours_a_held_topic_lock(
@@ -972,7 +972,7 @@ def test_save_and_load_topic_round_trip_every_field(tmp_path: Path) -> None:
         topic="widget",
         current_cycle=4,
         next_turn="review",
-        brief_cycle=3,
+        specifications_cycle=3,
         feedback_cycle=3,
         implementation_attempt=7,
         working_dir=working_dir,
@@ -1857,7 +1857,7 @@ def test_prepare_survives_disconnected_stdout_and_stderr(root_dir: Path) -> None
         topic="widget",
         current_cycle=1,
         next_turn="plan",
-        brief_cycle=1,
+        specifications_cycle=1,
     )
 
 
@@ -2181,7 +2181,7 @@ def arrange_session_topic(
         topic="widget",
         current_cycle=1,
         next_turn="plan" if role_name == "reviewer" else "implement",
-        brief_cycle=1,
+        specifications_cycle=1,
         working_dir=working_dir,
         reviewer=role if role_name == "reviewer" else other_reviewer,
         implementor=role if role_name == "implementor" else other_implementor,
@@ -2580,7 +2580,7 @@ def test_roles_keep_separate_sessions_across_reload(
         topic="widget",
         current_cycle=1,
         next_turn="plan",
-        brief_cycle=1,
+        specifications_cycle=1,
         working_dir=working_dir,
         reviewer=runner.Role(cli="claude", model="review-model"),
         implementor=runner.Role(cli="codex", model="implement-model"),
@@ -2910,7 +2910,7 @@ def arrange_turn_topic(
         topic="widget",
         current_cycle=1,
         next_turn=next_turn,
-        brief_cycle=1,
+        specifications_cycle=1,
         working_dir=working_dir,
         reviewer=runner.Role("claude", "model-r", session_id=reviewer_id),
         implementor=runner.Role("claude", "model-i", session_id=implementor_id),
@@ -2957,12 +2957,12 @@ def test_invalid_implementation_transcript_fails(
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md")
+    write_cycle_files(cycle_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md")
     arrange_turn_topic(
         topic_dir,
         working_dir,
         "review",
-        brief_cycle=1,
+        specifications_cycle=1,
         implementation_attempt=1,
     )
     attempt = runner.Attempt(cycle_dir, "implement", 1)
@@ -2985,7 +2985,7 @@ IMPLEMENT_TRANSCRIPT = b'{"type": "arranged"}\n[1, 2]\n"text"\nnull\n'
 
 def arrange_review_cycle(topic_dir: Path, working_dir: Path) -> Path:
     cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
+    write_cycle_files(cycle_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
     (cycle_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
     (cycle_dir / "implement-01.stderr.txt").write_bytes(b"")
     arrange_turn_topic(topic_dir, working_dir, "review", implementation_attempt=1)
@@ -3065,7 +3065,7 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_01_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
+    write_cycle_files(cycle_01_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
     cycle_02_dir = runner.derive_cycle_dir(topic_dir, 2)
     write_cycle_files(cycle_02_dir, "FEEDBACK.md", "verdict.json")
     (cycle_02_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
@@ -3074,13 +3074,13 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
     (cycle_02_dir / "implement-03.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
     (cycle_02_dir / "implement-03.stderr.txt").write_text("warn\n")
     decoy_dir = runner.derive_cycle_dir(topic_dir, 3)
-    write_cycle_files(decoy_dir, "REVIEWER_PROMPT.md", "FEEDBACK.md")
+    write_cycle_files(decoy_dir, "SPECIFICATIONS.md", "FEEDBACK.md")
     arrange_turn_topic(
         topic_dir,
         working_dir,
         "review",
         current_cycle=2,
-        brief_cycle=1,
+        specifications_cycle=1,
         feedback_cycle=1,
         implementation_attempt=3,
     )
@@ -3101,7 +3101,7 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
         "cycle": 2,
         "working_dir": str(working_dir),
         "read_paths": {
-            "reviewer_prompt_path": str(cycle_01_dir / "REVIEWER_PROMPT.md"),
+            "specifications_path": str(cycle_01_dir / "SPECIFICATIONS.md"),
             "implementor_prompt_path": str(cycle_01_dir / "IMPLEMENTOR_PROMPT.md"),
             "instructions_path": str(cycle_01_dir / "FEEDBACK.md"),
         },
@@ -3141,10 +3141,10 @@ def test_implement_handoff_names_the_applicable_brief_after_a_newer_brief(
     for cycle_number in (1, 3):
         write_cycle_files(
             runner.derive_cycle_dir(topic_dir, cycle_number),
-            "REVIEWER_PROMPT.md",
+            "SPECIFICATIONS.md",
             "IMPLEMENTOR_PROMPT.md",
         )
-    arrange_turn_topic(topic_dir, working_dir, "implement", current_cycle=3, brief_cycle=3)
+    arrange_turn_topic(topic_dir, working_dir, "implement", current_cycle=3, specifications_cycle=3)
     agents.queue(AgentOutcome())
 
     with active_session() as session:
@@ -3153,7 +3153,7 @@ def test_implement_handoff_names_the_applicable_brief_after_a_newer_brief(
     cycle_03_dir = runner.derive_cycle_dir(topic_dir, 3)
     handoff = agents.requests[-1].handoff
     assert handoff["read_paths"] == {
-        "reviewer_prompt_path": str(cycle_03_dir / "REVIEWER_PROMPT.md"),
+        "specifications_path": str(cycle_03_dir / "SPECIFICATIONS.md"),
         "instructions_path": str(cycle_03_dir / "IMPLEMENTOR_PROMPT.md"),
     }
     assert handoff["write_paths"] == {}
@@ -3165,7 +3165,7 @@ def test_implement_handoff_names_the_applicable_brief_after_a_newer_brief(
 @pytest.mark.parametrize("input_state", ["missing", "blank"])
 @pytest.mark.parametrize(
     "next_turn, omitted_filename, feedback_cycle",
-    [("plan", "REVIEWER_PROMPT.md", None), ("implement", "FEEDBACK.md", 1)],
+    [("plan", "SPECIFICATIONS.md", None), ("implement", "FEEDBACK.md", 1)],
 )
 def test_missing_or_blank_turn_input_fails_before_spawning(
     monkeypatch: pytest.MonkeyPatch,
@@ -3187,10 +3187,10 @@ def test_missing_or_blank_turn_input_fails_before_spawning(
     agents = ExternalAgents(monkeypatch, topic_dir)
     current_cycle = 2 if feedback_cycle is not None else 1
     cycle_dir = runner.derive_cycle_dir(topic_dir, current_cycle)
-    brief_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(brief_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
+    specifications_dir = runner.derive_cycle_dir(topic_dir, 1)
+    write_cycle_files(specifications_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
     cycle_dir.mkdir(parents=True, exist_ok=True)
-    omitted_path = brief_dir / omitted_filename
+    omitted_path = specifications_dir / omitted_filename
     if input_state == "blank":
         omitted_path.write_text("  \n")
     else:
@@ -3240,7 +3240,7 @@ def test_stale_outputs_alone_cannot_pass_a_retry(
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
+    write_cycle_files(cycle_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
     if next_turn == "review":
         (cycle_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
         (cycle_dir / "implement-01.stderr.txt").write_bytes(b"")
@@ -3389,7 +3389,7 @@ def test_native_failure_fails_even_when_outputs_are_valid(
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md", "IMPLEMENTOR_PROMPT.md")
+    write_cycle_files(cycle_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md")
     arrange_turn_topic(topic_dir, working_dir, "implement")
     agents.queue(AgentOutcome(completion="failed", exit_status=0))
 
@@ -3418,7 +3418,7 @@ def test_plan_handoff_asks_only_for_the_implementor_prompt(
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_dir, "REVIEWER_PROMPT.md")
+    write_cycle_files(cycle_dir, "SPECIFICATIONS.md")
     arrange_turn_topic(topic_dir, working_dir, "plan")
     agents.queue(AgentOutcome(writes=((cycle_dir / "IMPLEMENTOR_PROMPT.md", "Implement the fix.\n"),)))
 
@@ -3426,7 +3426,7 @@ def test_plan_handoff_asks_only_for_the_implementor_prompt(
         result = runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
     handoff = agents.requests[-1].handoff
-    assert handoff["read_paths"] == {"reviewer_prompt_path": str(cycle_dir / "REVIEWER_PROMPT.md")}
+    assert handoff["read_paths"] == {"specifications_path": str(cycle_dir / "SPECIFICATIONS.md")}
     assert handoff["write_paths"] == {"implementor_prompt_path": str(cycle_dir / "IMPLEMENTOR_PROMPT.md")}
     assert handoff["implementation_attempts"] == []
     assert result.verdict is None
@@ -3437,8 +3437,8 @@ def test_plan_handoff_asks_only_for_the_implementor_prompt(
 def create_prepared_topic(root_dir: Path) -> Path:
     assert runner.main(["prepare", "--topic", "widget"]) == 0
     topic_dir = runner.derive_topic_dir(root_dir, "widget")
-    brief_path = runner.derive_cycle_dir(topic_dir, 1) / runner.REVIEWER_PROMPT_FILENAME
-    brief_path.write_text("# Review the widget\nImplement it carefully.\n")
+    specifications_path = runner.derive_cycle_dir(topic_dir, 1) / runner.SPECIFICATIONS_FILENAME
+    specifications_path.write_text("# Review the widget\nImplement it carefully.\n")
     return topic_dir
 
 
@@ -3632,11 +3632,11 @@ def test_first_use_refusals_pin_nothing_and_a_corrected_command_succeeds(
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
     cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    brief_path = cycle_dir / runner.REVIEWER_PROMPT_FILENAME
+    specifications_path = cycle_dir / runner.SPECIFICATIONS_FILENAME
     if failure == "missing brief":
-        brief_path.unlink()
+        specifications_path.unlink()
     if failure == "blank brief":
-        brief_path.write_text("  \n")
+        specifications_path.write_text("  \n")
     arguments = build_run_arguments(working_dir)
     corrected_arguments = list(arguments)
     match failure:
@@ -3669,7 +3669,7 @@ def test_first_use_refusals_pin_nothing_and_a_corrected_command_succeeds(
     assert loaded_topic.implementor is None
 
     if failure in ("missing brief", "blank brief"):
-        brief_path.write_text("# Corrected brief\n")
+        specifications_path.write_text("# Corrected brief\n")
     queue_successful_cycle(agents, cycle_dir)
 
     corrected_status = runner.main(corrected_arguments)
@@ -4514,7 +4514,7 @@ def test_recorded_continuation_with_missing_directory_resumes_from_confirmed_rej
         "cycle-01",
         "cycle-02",
     ]
-    assert not (cycle_02_dir / runner.REVIEWER_PROMPT_FILENAME).exists()
+    assert not (cycle_02_dir / runner.SPECIFICATIONS_FILENAME).exists()
     assert list(cycle_02_dir.glob("plan-*")) == []
     loaded_topic = runner.load_topic(topic_dir)
     assert loaded_topic.reviewer.session_id == rejected_topic.reviewer.session_id
@@ -4566,7 +4566,7 @@ def test_default_budget_stops_after_five_rejections_and_a_fresh_run_resumes(
     assert agents.turns()[-2:] == ["implement", "review"]
     assert cycle_06_dir.is_dir()
     assert list(cycle_06_dir.glob("plan-*")) == []
-    assert not (cycle_06_dir / runner.REVIEWER_PROMPT_FILENAME).exists()
+    assert not (cycle_06_dir / runner.SPECIFICATIONS_FILENAME).exists()
     resumed_topic = runner.load_topic(topic_dir)
     assert resumed_topic.current_cycle == 6
     assert resumed_topic.reviewer.session_id == exhausted_topic.reviewer.session_id
@@ -4710,13 +4710,13 @@ def test_prepare_after_a_finished_or_abandoned_cycle_plans_anew_in_the_same_sess
         assert snapshot_files(cycle_dir) == snapshot
     prepared_topic = runner.load_topic(topic_dir)
     new_cycle_dir = runner.derive_cycle_dir(topic_dir, new_cycle_number)
-    second_brief_path = new_cycle_dir / runner.REVIEWER_PROMPT_FILENAME
+    second_specifications_path = new_cycle_dir / runner.SPECIFICATIONS_FILENAME
     assert prepared_topic.current_cycle == new_cycle_number
-    assert prepared_topic.brief_cycle == new_cycle_number
+    assert prepared_topic.specifications_cycle == new_cycle_number
     assert prepared_topic.feedback_cycle is None
     assert prepared_topic.reviewer.session_id == finished_topic.reviewer.session_id
     assert prepared_topic.implementor.session_id == finished_topic.implementor.session_id
-    second_brief_path.write_text("# The new brief\n")
+    second_specifications_path.write_text("# The new brief\n")
     queue_successful_cycle(agents, new_cycle_dir)
 
     second_status = runner.main(["run", "--topic", "widget"])
@@ -4725,7 +4725,7 @@ def test_prepare_after_a_finished_or_abandoned_cycle_plans_anew_in_the_same_sess
     assert agents.turns()[-3:] == ["plan", "implement", "review"]
     plan_request = find_request_with_turn(agents, "plan", cycle=new_cycle_number)
     implement_request = find_request_with_turn(agents, "implement", cycle=new_cycle_number)
-    assert plan_request.handoff["read_paths"] == {"reviewer_prompt_path": str(second_brief_path)}
+    assert plan_request.handoff["read_paths"] == {"specifications_path": str(second_specifications_path)}
     assert implement_request.handoff["read_paths"]["instructions_path"] == str(
         new_cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
     )
@@ -4764,7 +4764,7 @@ def test_prepared_cycle_without_a_brief_refuses_before_spawning(
     stderr = capfd.readouterr().err
     second_cycle_dir = runner.derive_cycle_dir(topic_dir, 2)
     assert status == 1
-    assert str(second_cycle_dir / runner.REVIEWER_PROMPT_FILENAME) in stderr
+    assert str(second_cycle_dir / runner.SPECIFICATIONS_FILENAME) in stderr
     assert agents.turns() == ["plan", "implement", "review"]
     assert sorted(path.name for path in topic_dir.glob("cycle-*")) == [
         "cycle-01",
@@ -4882,7 +4882,7 @@ def test_prepare_new_brief_ignores_unreadable_terminal_cycle(
             topic="widget",
             current_cycle=1,
             next_turn="accepted",
-            brief_cycle=1,
+            specifications_cycle=1,
             implementation_attempt=1,
             working_dir=working_dir,
             reviewer=runner.Role("claude", "model-r", session_id="rev-1"),

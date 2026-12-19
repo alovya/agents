@@ -29,7 +29,7 @@ CANONICAL_UUID_LINE_PATTERN = re.compile(rb"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}
 CYCLES_DIRECTORY_NAME = ".cycles"
 MANIFEST_FILENAME = "topic.json"
 LOCK_FILENAME = "lock"
-REVIEWER_PROMPT_FILENAME = "REVIEWER_PROMPT.md"
+SPECIFICATIONS_FILENAME = "SPECIFICATIONS.md"
 IMPLEMENTOR_PROMPT_FILENAME = "IMPLEMENTOR_PROMPT.md"
 FEEDBACK_FILENAME = "FEEDBACK.md"
 VERDICT_FILENAME = "verdict.json"
@@ -67,7 +67,7 @@ class Topic:
     topic: str
     current_cycle: int
     next_turn: Progress
-    brief_cycle: int
+    specifications_cycle: int
     feedback_cycle: int | None = None
     implementation_attempt: int | None = None
     working_dir: Path | None = None
@@ -143,15 +143,15 @@ def deserialise_topic(raw_topic: Any, expected_topic: str) -> Topic:
     if not isinstance(next_turn, str) or next_turn not in get_args(Progress):
         raise ValueError(f"next_turn must be one of {get_args(Progress)}, got {next_turn!r}.")
     current_cycle = require_positive_int(raw_topic["current_cycle"], "current_cycle")
-    brief_cycle = require_positive_int(raw_topic["brief_cycle"], "brief_cycle")
-    if brief_cycle > current_cycle or (next_turn == "plan" and brief_cycle != current_cycle):
+    specifications_cycle = require_positive_int(raw_topic["specifications_cycle"], "specifications_cycle")
+    if specifications_cycle > current_cycle or (next_turn == "plan" and specifications_cycle != current_cycle):
         raise ValueError(
-            f"brief_cycle {brief_cycle} is invalid for current_cycle {current_cycle} and next_turn {next_turn!r}."
+            f"specifications_cycle {specifications_cycle} is invalid for current_cycle {current_cycle} and next_turn {next_turn!r}."
         )
     feedback_cycle = raw_topic["feedback_cycle"]
     if feedback_cycle is not None:
         require_positive_int(feedback_cycle, "feedback_cycle")
-    expected_feedback = None if brief_cycle == current_cycle else current_cycle - 1
+    expected_feedback = None if specifications_cycle == current_cycle else current_cycle - 1
     if feedback_cycle != expected_feedback:
         raise ValueError(f"feedback_cycle must be {expected_feedback!r}, got {feedback_cycle!r}.")
     implementation_attempt = raw_topic["implementation_attempt"]
@@ -190,7 +190,7 @@ def deserialise_topic(raw_topic: Any, expected_topic: str) -> Topic:
         topic=topic_name,
         current_cycle=current_cycle,
         next_turn=cast(Progress, next_turn),
-        brief_cycle=brief_cycle,
+        specifications_cycle=specifications_cycle,
         feedback_cycle=feedback_cycle,
         implementation_attempt=implementation_attempt,
         working_dir=working_dir,
@@ -209,7 +209,7 @@ def save_topic(topic_dir: Path, topic: Topic) -> None:
         "topic": topic.topic,
         "current_cycle": topic.current_cycle,
         "next_turn": topic.next_turn,
-        "brief_cycle": topic.brief_cycle,
+        "specifications_cycle": topic.specifications_cycle,
         "feedback_cycle": topic.feedback_cycle,
         "implementation_attempt": topic.implementation_attempt,
         "working_dir": None if topic.working_dir is None else str(topic.working_dir),
@@ -275,7 +275,7 @@ def prepare_topic(topic_dir: Path, abandon_incomplete_cycle: bool) -> Path:
     """Requires an existing topic directory whose lock the caller already holds."""
     topic = load_topic(topic_dir)
     if topic is None:
-        first_topic = Topic(topic=topic_dir.name, current_cycle=1, next_turn="plan", brief_cycle=1)
+        first_topic = Topic(topic=topic_dir.name, current_cycle=1, next_turn="plan", specifications_cycle=1)
         return allocate_cycle(topic_dir, first_topic)
     current_cycle_dir = derive_cycle_dir(topic_dir, topic.current_cycle)
     if topic.next_turn == "plan" and not has_plan_attempts(current_cycle_dir):
@@ -287,7 +287,7 @@ def prepare_topic(topic_dir: Path, abandon_incomplete_cycle: bool) -> Path:
             topic,
             current_cycle=next_cycle_number,
             next_turn="plan",
-            brief_cycle=next_cycle_number,
+            specifications_cycle=next_cycle_number,
             feedback_cycle=None,
             implementation_attempt=None,
         )
@@ -1276,20 +1276,22 @@ SHARED_PROMPT_RULES = (
     "inputs and earlier cycles) as read-only. Only the implementor edits files under "
     "working_dir, and the reviewer never does. Identify and preserve pre-existing "
     "edits. Commits, pushes, branch changes and pull-request operations are permitted "
-    "only when the brief at reviewer_prompt_path explicitly authorises them, and an "
-    "authorisation in an earlier brief does not carry over to a newer one. Exit "
-    "cleanly when done and never wait for the other role."
+    "only when the specifications at specifications_path explicitly authorise them, "
+    "and an authorisation in earlier specifications does not carry over to newer "
+    "ones. Exit cleanly when done and never wait for the other role."
 )
 
 TURN_PROMPT_INSTRUCTIONS: dict[TurnName, str] = {
     "plan": (
-        "Inspect the scope of the work. The newest brief supplements earlier briefs "
-        "and overrides contradictions; communicate any change of direction; state "
-        "which restricted actions, if any, the brief authorises; then write a "
-        "self-contained implementation and verification prompt to implementor_prompt_path."
+        "Inspect the scope of the work. The newest specifications supplement earlier "
+        "specifications and override contradictions; communicate any change of "
+        "direction; state which restricted actions, if any, the specifications "
+        "authorise; then write a self-contained implementation and verification "
+        "prompt to implementor_prompt_path."
     ),
     "implement": (
-        "Carry out and verify the instructions at instructions_path, checking the brief before any restricted action."
+        "Carry out and verify the instructions at instructions_path, checking the "
+        "specifications before any restricted action."
     ),
     "review": (
         "Inspect the actual changes and run the checks independently. Consult the "
@@ -1355,27 +1357,27 @@ def read_verdict(verdict_path: Path) -> Literal["accept", "reject"]:
 
 
 def check_turn_inputs(topic_dir: Path, topic: Topic) -> tuple[dict[str, Path], dict[str, Path]]:
-    brief_dir = derive_cycle_dir(topic_dir, topic.brief_cycle)
+    specifications_dir = derive_cycle_dir(topic_dir, topic.specifications_cycle)
     current_dir = derive_cycle_dir(topic_dir, topic.current_cycle)
-    reviewer_prompt_path = brief_dir / REVIEWER_PROMPT_FILENAME
-    implementor_prompt_path = brief_dir / IMPLEMENTOR_PROMPT_FILENAME
+    specifications_path = specifications_dir / SPECIFICATIONS_FILENAME
+    implementor_prompt_path = specifications_dir / IMPLEMENTOR_PROMPT_FILENAME
     instructions_path = (
         implementor_prompt_path
         if topic.feedback_cycle is None
         else derive_cycle_dir(topic_dir, topic.feedback_cycle) / FEEDBACK_FILENAME
     )
     if topic.next_turn == "plan":
-        read_paths = {"reviewer_prompt_path": reviewer_prompt_path}
+        read_paths = {"specifications_path": specifications_path}
         write_paths = {"implementor_prompt_path": implementor_prompt_path}
     elif topic.next_turn == "implement":
         read_paths = {
-            "reviewer_prompt_path": reviewer_prompt_path,
+            "specifications_path": specifications_path,
             "instructions_path": instructions_path,
         }
         write_paths = {}
     else:
         read_paths = {
-            "reviewer_prompt_path": reviewer_prompt_path,
+            "specifications_path": specifications_path,
             "implementor_prompt_path": implementor_prompt_path,
             "instructions_path": instructions_path,
         }
@@ -1579,7 +1581,7 @@ def run_run_command(topic_dir: Path, arguments: argparse.Namespace, live_output:
                     raise RunnerError(
                         f"accepted: topic {topic.topic} cycle {topic.current_cycle:02d} "
                         f"feedback {feedback_path}; "
-                        f"run prepare --topic {topic.topic!r} to prepare a new brief"
+                        f"run prepare --topic {topic.topic!r} to prepare new specifications"
                     )
                 permissions = Permissions(
                     reviewer=arguments.reviewer_bypass_permissions,
