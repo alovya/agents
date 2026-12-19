@@ -16,11 +16,11 @@ from typing import BinaryIO, Callable, Iterator, Literal
 
 import pytest
 
-SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "run-implementor-reviewer-cycle"
-RUNNER_PATH = SKILL_DIR / "run_implementor_reviewer_cycle.py"
+SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "run-implementor-reviewer-loop"
+RUNNER_PATH = SKILL_DIR / "run_implementor_reviewer_loop.py"
 sys.path.insert(0, str(SKILL_DIR))
 
-import run_implementor_reviewer_cycle as runner  # noqa: E402
+import run_implementor_reviewer_loop as runner  # noqa: E402
 
 pytestmark = pytest.mark.filterwarnings(
     "error::ResourceWarning",
@@ -1430,7 +1430,7 @@ def _child_trap_sigterm(group_path_str: str, ready_path_str: str, trapped_path_s
 
 def _build_helper_command(function_name: str, *arguments: str) -> list[str]:
     test_dir = str(Path(__file__).resolve().parent)
-    code = f"import sys; sys.path.insert(0, {test_dir!r}); import test_run_implementor_reviewer_cycle as mod; mod.{function_name}(*sys.argv[1:])"
+    code = f"import sys; sys.path.insert(0, {test_dir!r}); import test_run_implementor_reviewer_loop as mod; mod.{function_name}(*sys.argv[1:])"
     return [sys.executable, "-c", code, *arguments]
 
 
@@ -4923,15 +4923,15 @@ def test_installed_skill_link_runs_its_companion(root_dir: Path) -> None:
         timeout=10,
     )
 
-    linked_dir = cursor_home_dir / "skills" / "run-implementor-reviewer-cycle"
+    linked_dir = cursor_home_dir / "skills" / "run-implementor-reviewer-loop"
     assert installation.returncode == 0
     assert linked_dir.is_symlink()
     assert linked_dir.resolve() == SKILL_DIR
-    assert front_matter_name(linked_dir / "SKILL.md") == "run-implementor-reviewer-cycle"
+    assert front_matter_name(linked_dir / "SKILL.md") == "run-implementor-reviewer-loop"
 
     environment = os.environ.copy()
     environment["AGENTS_REPO_ROOT"] = str(root_dir)
-    linked_runner_path = linked_dir / "run_implementor_reviewer_cycle.py"
+    linked_runner_path = linked_dir / "run_implementor_reviewer_loop.py"
 
     prepare_help = invoke(linked_runner_path, environment, "prepare", "--help")
     run_help = invoke(linked_runner_path, environment, "run", "--help")

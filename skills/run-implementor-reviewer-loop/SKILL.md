@@ -1,5 +1,5 @@
 ---
-name: run-implementor-reviewer-cycle
+name: run-implementor-reviewer-loop
 description: Run a task brief through a standalone reviewer-planned implementor and reviewer loop using the agent, pi, codex or claude CLIs. Use when the user asks for an implementor/reviewer cycle on a topic.
 ---
 
@@ -20,7 +20,7 @@ A topic is configured on its first `run`. Supply both explicit CLI and model pai
 Set `working_dir`, `reviewer_model` and `implementor_model` to concrete values, then run:
 
 ```bash
-runner_path="$AGENTS_REPO_ROOT/skills/run-implementor-reviewer-cycle/run_implementor_reviewer_cycle.py"
+runner_path="$AGENTS_REPO_ROOT/skills/run-implementor-reviewer-loop/run_implementor_reviewer_loop.py"
 cycle_dir=$(python3 "$runner_path" prepare --topic widget-fix) || exit 1
 # Write objectives, context, constraints and acceptance criteria to "$cycle_dir/REVIEWER_PROMPT.md", then:
 python3 "$runner_path" run --topic widget-fix --working-dir "$working_dir" \
