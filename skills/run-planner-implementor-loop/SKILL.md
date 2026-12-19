@@ -77,7 +77,13 @@ Then write the new specifications and run.
 - A cycle directory holds the files its turns produced: `SPECIFICATIONS.md`, which the chat writes as the task specifications; `IMPLEMENTOR_PROMPT.md`, which the planner writes during the plan turn of the specifications' cycle; `FEEDBACK.md` and `verdict.json`, which the planner writes during the review turn; per-attempt `<turn>-NN.jsonl`, `<turn>-NN.stderr.txt` and `<turn>-NN.handoff.json`; and, only when an `agent` role session is first created, `<turn>-NN.create-chat.stdout.txt` and `<turn>-NN.create-chat.stderr.txt`. Each turn's stderr header reads `widget-fix cycle 1: plan attempt 01 via agent`.
 - There is one native session per role. The planner keeps one session across planning and review; the implementor keeps one across implementation attempts.
 - The planner plans once per specifications. Later reviews only send feedback; they do not re-plan unless new specifications are prepared.
-- New specifications supplement earlier specifications, and the newest take precedence where they conflict. Restricted actions - commits, pushes, branch changes and pull-request operations - are authorised only by the newest specifications.
+- New specifications supplement earlier specifications, and the newest take precedence where they conflict.
+- Each turn uses an explicit contract with no overloaded paths:
+  - `plan` (planner): reads `SPECIFICATIONS.md`, writes a self-contained `IMPLEMENTOR_PROMPT.md`.
+  - `implement` without prior feedback (implementor): reads `IMPLEMENTOR_PROMPT.md`.
+  - `review` without prior feedback (planner): reads `SPECIFICATIONS.md` (plus `implementation_attempts` as optional diagnostic evidence), writes `FEEDBACK.md` and `verdict.json`.
+  - `implement` after rejection (implementor): reads the previous cycle's `FEEDBACK.md` (`previous_feedback_path`), which must be self-contained.
+  - `review` after rejection (planner): reads `SPECIFICATIONS.md` and `previous_feedback_path` (plus `implementation_attempts`), writes the current cycle's `FEEDBACK.md` and `verdict.json`.
 - Re-running `prepare` on a cycle with no started plan returns that unused prepared directory.
 - The runner refuses a topic while another runner holds its lock. Run one invocation at a time.
 - The default budget is five cycles per invocation. Use `--max-cycles` to choose another positive integer.
@@ -118,9 +124,8 @@ A `rejected:` line is never the final line: the runner starts the next cycle str
 
 ## Roles, work and permissions
 
-- The role boundaries are instruction-only. Only the implementor edits files under the working directory; the planner never does. Both treat the topic directory's manifest, lock, logs, handoffs, inputs and earlier cycles as read-only.
-- Identify and preserve existing work.
-- Runtime agents must not commit, push, change branches or perform pull-request actions unless the newest specifications authorise it. An authorisation in earlier specifications does not carry over to newer ones.
+- The role boundaries are instruction-only. Within the topic directory, agents write only to paths listed in `write_paths`. Only the implementor edits files under the working directory; the planner never does. Preserve pre-existing edits and exit cleanly when done.
+- Task constraints and permissions belong in `SPECIFICATIONS.md` and the planner's `IMPLEMENTOR_PROMPT.md` / `FEEDBACK.md`, not in the runner.
 - Permission bypass is per invocation and must be separately authorised by the user: `--planner-bypass-permissions` and `--implementor-bypass-permissions`.
 - `agent` bypass adds `--force`. Claude uses `bypassPermissions`. Pi has no native approval-bypass flag, so a Pi bypass is refused before launch. Codex normally runs with `workspace-write` sandboxing plus the topic directory; bypass disables both its sandboxing and its approvals.
 - The planner reads the implementor's transcripts as diagnostic evidence but cannot see hidden reasoning, so do not promise the user any insight into it. The planner coaches the implementor only where evidence supports it: observed mistakes, stated doubts and verification gaps.

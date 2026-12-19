@@ -3102,8 +3102,7 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
         "working_dir": str(working_dir),
         "read_paths": {
             "specifications_path": str(cycle_01_dir / "SPECIFICATIONS.md"),
-            "implementor_prompt_path": str(cycle_01_dir / "IMPLEMENTOR_PROMPT.md"),
-            "instructions_path": str(cycle_01_dir / "FEEDBACK.md"),
+            "previous_feedback_path": str(cycle_01_dir / "FEEDBACK.md"),
         },
         "implementation_attempts": [
             build_expected_evidence(cycle_02_dir, 1, confirmed=False, stderr=True),
@@ -3115,6 +3114,7 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
             "verdict_path": str(cycle_02_dir / "verdict.json"),
         },
     }
+    assert "Verify every issue in previous_feedback_path independently." in agents.requests[-1].command[-1]
     assert result.verdict == verdict
     assert result.attempt.number == 1
     assert str(result.attempt.handoff_path) in agents.requests[-1].command[-1]
@@ -3153,11 +3153,11 @@ def test_implement_handoff_names_the_applicable_brief_after_a_newer_brief(
     cycle_03_dir = runner.derive_cycle_dir(topic_dir, 3)
     handoff = agents.requests[-1].handoff
     assert handoff["read_paths"] == {
-        "specifications_path": str(cycle_03_dir / "SPECIFICATIONS.md"),
-        "instructions_path": str(cycle_03_dir / "IMPLEMENTOR_PROMPT.md"),
+        "implementor_prompt_path": str(cycle_03_dir / "IMPLEMENTOR_PROMPT.md"),
     }
     assert handoff["write_paths"] == {}
-    assert handoff["implementation_attempts"] == []
+    assert "implementation_attempts" not in handoff
+    assert "Implement the work described in implementor_prompt_path." in agents.requests[-1].command[-1]
     assert str(result.attempt.handoff_path) in agents.requests[-1].command[-1]
     assert json.loads(result.attempt.handoff_path.read_text()) == handoff
 
@@ -3165,7 +3165,14 @@ def test_implement_handoff_names_the_applicable_brief_after_a_newer_brief(
 @pytest.mark.parametrize("input_state", ["missing", "blank"])
 @pytest.mark.parametrize(
     "next_turn, omitted_filename, feedback_cycle",
-    [("plan", "SPECIFICATIONS.md", None), ("implement", "FEEDBACK.md", 1)],
+    [
+        ("plan", "SPECIFICATIONS.md", None),
+        ("implement", "IMPLEMENTOR_PROMPT.md", None),
+        ("review", "SPECIFICATIONS.md", None),
+        ("implement", "FEEDBACK.md", 1),
+        ("review", "SPECIFICATIONS.md", 1),
+        ("review", "FEEDBACK.md", 1),
+    ],
 )
 def test_missing_or_blank_turn_input_fails_before_spawning(
     monkeypatch: pytest.MonkeyPatch,
@@ -3190,6 +3197,12 @@ def test_missing_or_blank_turn_input_fails_before_spawning(
     specifications_dir = runner.derive_cycle_dir(topic_dir, 1)
     write_cycle_files(specifications_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
     cycle_dir.mkdir(parents=True, exist_ok=True)
+    implementation_attempt = None
+    if next_turn == "review":
+        implementation_attempt = 1
+        confirmed = runner.Attempt(cycle_dir, "implement", 1)
+        confirmed.transcript_path.write_text('{"ok": true}\n')
+        confirmed.stderr_path.write_text("stderr\n")
     omitted_path = specifications_dir / omitted_filename
     if input_state == "blank":
         omitted_path.write_text("  \n")
@@ -3201,6 +3214,7 @@ def test_missing_or_blank_turn_input_fails_before_spawning(
         next_turn,
         current_cycle=current_cycle,
         feedback_cycle=feedback_cycle,
+        implementation_attempt=implementation_attempt,
     )
     manifest_before = runner.derive_manifest_path(topic_dir).read_bytes()
 
@@ -3210,7 +3224,7 @@ def test_missing_or_blank_turn_input_fails_before_spawning(
 
     assert str(omitted_path) in str(raised.value)
     assert agents.requests == []
-    assert not list(cycle_dir.glob("*-01.*"))
+    assert not list(cycle_dir.glob(f"{next_turn}-01.*"))
     assert runner.derive_manifest_path(topic_dir).read_bytes() == manifest_before
 
 
@@ -3428,7 +3442,7 @@ def test_plan_handoff_asks_only_for_the_implementor_prompt(
     handoff = agents.requests[-1].handoff
     assert handoff["read_paths"] == {"specifications_path": str(cycle_dir / "SPECIFICATIONS.md")}
     assert handoff["write_paths"] == {"implementor_prompt_path": str(cycle_dir / "IMPLEMENTOR_PROMPT.md")}
-    assert handoff["implementation_attempts"] == []
+    assert "implementation_attempts" not in handoff
     assert result.verdict is None
     assert (cycle_dir / "IMPLEMENTOR_PROMPT.md").read_text() == "Implement the fix.\n"
     assert len(agents.requests) == 1
@@ -4404,11 +4418,11 @@ def test_rejected_work_survives_interrupted_continuation(
         interrupted_topic.next_turn,
         interrupted_topic.feedback_cycle,
     ) == (2, "implement", 1)
-    continuation_instructions = [
-        request.handoff["read_paths"]["instructions_path"]
+    continuation_read_paths = [
+        request.handoff["read_paths"]
         for request in find_requests_with_turn(agents, "implement", cycle=2)
     ]
-    assert continuation_instructions == [str(cycle_01_feedback_path)] * 2
+    assert continuation_read_paths == [{"previous_feedback_path": str(cycle_01_feedback_path)}] * 2
     review_handoff = find_request_with_turn(agents, "review", cycle=2).handoff
     assert [item["outcome"] for item in review_handoff["implementation_attempts"]] == [
         "unconfirmed",
@@ -4509,7 +4523,7 @@ def test_recorded_continuation_with_missing_directory_resumes_from_confirmed_rej
     assert status == 0
     assert agents.turns()[-2:] == ["implement", "review"]
     implement_request = find_request_with_turn(agents, "implement", cycle=2)
-    assert implement_request.handoff["read_paths"]["instructions_path"] == str(cycle_01_feedback_path)
+    assert implement_request.handoff["read_paths"] == {"previous_feedback_path": str(cycle_01_feedback_path)}
     assert sorted(path.name for path in topic_dir.glob("cycle-*")) == [
         "cycle-01",
         "cycle-02",
@@ -4725,10 +4739,12 @@ def test_prepare_after_a_finished_or_abandoned_cycle_plans_anew_in_the_same_sess
     assert agents.turns()[-3:] == ["plan", "implement", "review"]
     plan_request = find_request_with_turn(agents, "plan", cycle=new_cycle_number)
     implement_request = find_request_with_turn(agents, "implement", cycle=new_cycle_number)
+    review_request = find_request_with_turn(agents, "review", cycle=new_cycle_number)
     assert plan_request.handoff["read_paths"] == {"specifications_path": str(second_specifications_path)}
-    assert implement_request.handoff["read_paths"]["instructions_path"] == str(
-        new_cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
-    )
+    assert implement_request.handoff["read_paths"] == {
+        "implementor_prompt_path": str(new_cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME)
+    }
+    assert review_request.handoff["read_paths"] == {"specifications_path": str(second_specifications_path)}
     assert read_option_value(plan_request.command, "--resume") == finished_topic.planner.session_id
     assert read_option_value(implement_request.command, "--resume") == finished_topic.implementor.session_id
 
