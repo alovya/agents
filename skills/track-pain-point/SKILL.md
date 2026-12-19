@@ -1,9 +1,9 @@
 ---
-name: track-pain-points
+name: track-pain-point
 description: Read, record, and remove solved workflow pain points in $AGENTS_REPO_ROOT/.pain-points/.
 ---
 
-# Track pain points
+# Track a pain point
 
 Use this skill to record, read, or close workflow pain points.
 
