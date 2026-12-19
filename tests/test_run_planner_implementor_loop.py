@@ -202,6 +202,7 @@ class ExternalAgents:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, root_dir: Path) -> None:
         self.requests: list[AgentRequest] = []
         self.children: list[subprocess.Popen[bytes]] = []
+        self._seen_handoff_paths: set[Path] = set(root_dir.rglob("*.handoff.json"))
         self._root_dir = root_dir
         self._outcomes: list[AgentOutcome] = []
         self._real_spawn_process = runner.spawn_process
@@ -231,11 +232,14 @@ class ExternalAgents:
         return process
 
     def _find_handoff(self, command: list[str]) -> dict | None:
-        prompt = command[-1]
-        for handoff_path in self._root_dir.rglob("*.handoff.json"):
-            if str(handoff_path) in prompt:
-                return json.loads(handoff_path.read_text())
-        return None
+        if command[:2] == ["agent", "create-chat"]:
+            return None
+        current = set(self._root_dir.rglob("*.handoff.json"))
+        new_paths = sorted(current - self._seen_handoff_paths)
+        self._seen_handoff_paths = current
+        if not new_paths:
+            return None
+        return json.loads(new_paths[-1].read_text())
 
     def _create_pi_session_file(self, command: list[str], working_dir: Path, outcome: AgentOutcome) -> None:
         if command[0] != "pi" or "--session-id" not in command or not outcome.creates_pi_session:
@@ -3114,10 +3118,12 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
             "verdict_path": str(cycle_02_dir / "verdict.json"),
         },
     }
-    assert "Verify every issue in previous_feedback_path independently." in agents.requests[-1].command[-1]
+    assert f"Also read {cycle_01_dir / 'FEEDBACK.md'} and verify every issue in it independently." in agents.requests[-1].command[-1]
     assert result.verdict == verdict
     assert result.attempt.number == 1
-    assert str(result.attempt.handoff_path) in agents.requests[-1].command[-1]
+    assert str(cycle_01_dir / "SPECIFICATIONS.md") in agents.requests[-1].command[-1]
+    assert str(cycle_02_dir / "FEEDBACK.md") in agents.requests[-1].command[-1]
+    assert str(cycle_02_dir / "verdict.json") in agents.requests[-1].command[-1]
     assert len(agents.requests) == 1
     assert (cycle_02_dir / "FEEDBACK.md").read_text() == "Fix X.\n"
 
@@ -3157,8 +3163,8 @@ def test_implement_handoff_names_the_applicable_brief_after_a_newer_brief(
     }
     assert handoff["write_paths"] == {}
     assert "implementation_attempts" not in handoff
-    assert "Implement the work described in implementor_prompt_path." in agents.requests[-1].command[-1]
-    assert str(result.attempt.handoff_path) in agents.requests[-1].command[-1]
+    assert f"Read {cycle_03_dir / 'IMPLEMENTOR_PROMPT.md'}." in agents.requests[-1].command[-1]
+    assert str(result.attempt.handoff_path) not in agents.requests[-1].command[-1]
     assert json.loads(result.attempt.handoff_path.read_text()) == handoff
 
 
