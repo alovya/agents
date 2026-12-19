@@ -1,11 +1,11 @@
 ---
-name: run-implementor-reviewer-loop
-description: Run task specifications through a standalone reviewer-planned implementor and reviewer loop using the agent, pi, codex or claude CLIs. Use when the user asks for an implementor/reviewer cycle on a topic.
+name: run-planner-implementor-loop
+description: Run task specifications through a standalone planner and implementor loop using the agent, pi, codex or claude CLIs. Use when the user asks for a planner/implementor loop on a topic.
 ---
 
-# Run an implementor and reviewer cycle
+# Run a planner and implementor loop
 
-Use this skill when the user asks to run a task through an implementor and reviewer cycle. The interactive chat supplies the task specifications. A reviewer plans once per specifications, an implementor works, and the reviewer accepts the work or sends actionable feedback straight back to the same implementor session. Each turn is a separate foreground process that exits; there is no inter-agent polling, no human input between turns and no dependency on another skill.
+Use this skill when the user asks to run a task through a planner and implementor loop. The interactive chat supplies the task specifications. A planner plans once per specifications, an implementor works, and the planner reviews the work to accept it or send actionable feedback straight back to the same implementor session. Each turn is a separate foreground process that exits; there is no inter-agent polling, no human input between turns and no dependency on another skill.
 
 ## Requirements
 
@@ -17,14 +17,14 @@ Use this skill when the user asks to run a task through an implementor and revie
 
 A topic is configured on its first `run`. Supply both explicit CLI and model pairs from the user's instructions or established preferences; ask the user when either is unknown. Each `--*-cli` value must be one of `agent`, `pi`, `codex` or `claude`. The `agent` and `codex` in the example are sample choices to replace with the user's, not defaults. Afterwards the pairs are pinned and later runs must omit them.
 
-Set `working_dir`, `reviewer_model` and `implementor_model` to concrete values, then run:
+Set `working_dir`, `planner_model` and `implementor_model` to concrete values, then run:
 
 ```bash
-runner_path="$AGENTS_REPO_ROOT/skills/run-implementor-reviewer-loop/run_implementor_reviewer_loop.py"
+runner_path="$AGENTS_REPO_ROOT/skills/run-planner-implementor-loop/run_planner_implementor_loop.py"
 cycle_dir=$(python3 "$runner_path" prepare --topic widget-fix) || exit 1
 # Write objectives, context, constraints and acceptance criteria to "$cycle_dir/SPECIFICATIONS.md", then:
 python3 "$runner_path" run --topic widget-fix --working-dir "$working_dir" \
-  --reviewer-cli agent --reviewer-model "$reviewer_model" \
+  --planner-cli agent --planner-model "$planner_model" \
   --implementor-cli codex --implementor-model "$implementor_model"
 ```
 
@@ -74,9 +74,9 @@ Then write the new specifications and run.
 
 - A topic is a lowercase hyphen-separated slug such as `widget-fix`. It owns `$AGENTS_REPO_ROOT/.cycles/<topic>/`.
 - Each cycle lives in `$AGENTS_REPO_ROOT/.cycles/<topic>/cycle-NN/`; numbering grows past 99.
-- A cycle directory holds the files its turns produced: `SPECIFICATIONS.md`, which the chat writes as the task specifications; `IMPLEMENTOR_PROMPT.md`, which the reviewer writes during the plan turn of the specifications' cycle; `FEEDBACK.md` and `verdict.json`, which the reviewer writes during the review turn; per-attempt `<turn>-NN.jsonl`, `<turn>-NN.stderr.txt` and `<turn>-NN.handoff.json`; and, only when an `agent` role session is first created, `<turn>-NN.create-chat.stdout.txt` and `<turn>-NN.create-chat.stderr.txt`. Each turn's stderr header reads `widget-fix cycle 1: plan attempt 01 via agent`.
-- There is one native session per role. The reviewer keeps one session across planning and review; the implementor keeps one across implementation attempts.
-- The reviewer plans once per specifications. Later reviews only send feedback; they do not re-plan unless new specifications are prepared.
+- A cycle directory holds the files its turns produced: `SPECIFICATIONS.md`, which the chat writes as the task specifications; `IMPLEMENTOR_PROMPT.md`, which the planner writes during the plan turn of the specifications' cycle; `FEEDBACK.md` and `verdict.json`, which the planner writes during the review turn; per-attempt `<turn>-NN.jsonl`, `<turn>-NN.stderr.txt` and `<turn>-NN.handoff.json`; and, only when an `agent` role session is first created, `<turn>-NN.create-chat.stdout.txt` and `<turn>-NN.create-chat.stderr.txt`. Each turn's stderr header reads `widget-fix cycle 1: plan attempt 01 via agent`.
+- There is one native session per role. The planner keeps one session across planning and review; the implementor keeps one across implementation attempts.
+- The planner plans once per specifications. Later reviews only send feedback; they do not re-plan unless new specifications are prepared.
 - New specifications supplement earlier specifications, and the newest take precedence where they conflict. Restricted actions - commits, pushes, branch changes and pull-request operations - are authorised only by the newest specifications.
 - Re-running `prepare` on a cycle with no started plan returns that unused prepared directory.
 - The runner refuses a topic while another runner holds its lock. Run one invocation at a time.
@@ -92,7 +92,7 @@ Then write the new specifications and run.
 
 Exit status is authoritative; never infer acceptance from files. Expected runner failures, including command-line usage errors, exit 1 with a final diagnostic line when stderr remains available.
 
-- Exit 0 means the reviewer accepted. Read and summarise the `FEEDBACK.md` named in the `accepted:` line.
+- Exit 0 means the planner accepted. Read and summarise the `FEEDBACK.md` named in the `accepted:` line.
 - If that line was not captured, for example because stderr was disconnected, the run was still accepted. Find the accepted cycle in `$AGENTS_REPO_ROOT/.cycles/<topic>/topic.json`: its `next_turn` is `accepted` and its `current_cycle` names the cycle whose `FEEDBACK.md` to read. Do not use the cycle that `prepare` printed, because a continuation may accept a later cycle.
 - Exit 1 whose final line starts with `accepted:` means the topic was already accepted earlier, so the runner refuses to run it again. Summarise the `FEEDBACK.md` that line names, and run `prepare` only if the user has new specifications.
 - Any other exit 1 reports the final stderr line. The table below maps how that line starts to what to rerun. Check the rows from top to bottom and use the first one that matches.
@@ -118,9 +118,9 @@ A `rejected:` line is never the final line: the runner starts the next cycle str
 
 ## Roles, work and permissions
 
-- The role boundaries are instruction-only. Only the implementor edits files under the working directory; the reviewer never does. Both treat the topic directory's manifest, lock, logs, handoffs, inputs and earlier cycles as read-only.
+- The role boundaries are instruction-only. Only the implementor edits files under the working directory; the planner never does. Both treat the topic directory's manifest, lock, logs, handoffs, inputs and earlier cycles as read-only.
 - Identify and preserve existing work.
 - Runtime agents must not commit, push, change branches or perform pull-request actions unless the newest specifications authorise it. An authorisation in earlier specifications does not carry over to newer ones.
-- Permission bypass is per invocation and must be separately authorised by the user: `--reviewer-bypass-permissions` and `--implementor-bypass-permissions`.
+- Permission bypass is per invocation and must be separately authorised by the user: `--planner-bypass-permissions` and `--implementor-bypass-permissions`.
 - `agent` bypass adds `--force`. Claude uses `bypassPermissions`. Pi has no native approval-bypass flag, so a Pi bypass is refused before launch. Codex normally runs with `workspace-write` sandboxing plus the topic directory; bypass disables both its sandboxing and its approvals.
-- The reviewer reads the implementor's transcripts as diagnostic evidence but cannot see hidden reasoning, so do not promise the user any insight into it. The reviewer coaches the implementor only where evidence supports it: observed mistakes, stated doubts and verification gaps.
+- The planner reads the implementor's transcripts as diagnostic evidence but cannot see hidden reasoning, so do not promise the user any insight into it. The planner coaches the implementor only where evidence supports it: observed mistakes, stated doubts and verification gaps.

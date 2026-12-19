@@ -16,11 +16,11 @@ from typing import BinaryIO, Callable, Iterator, Literal
 
 import pytest
 
-SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "run-implementor-reviewer-loop"
-RUNNER_PATH = SKILL_DIR / "run_implementor_reviewer_loop.py"
+SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "run-planner-implementor-loop"
+RUNNER_PATH = SKILL_DIR / "run_planner_implementor_loop.py"
 sys.path.insert(0, str(SKILL_DIR))
 
-import run_implementor_reviewer_loop as runner  # noqa: E402
+import run_planner_implementor_loop as runner  # noqa: E402
 
 pytestmark = pytest.mark.filterwarnings(
     "error::ResourceWarning",
@@ -464,7 +464,7 @@ def test_prepare_protects_a_started_cycle_without_plan_attempts(
     topic_dir.mkdir(parents=True)
     working_dir = root_dir / "work tree"
     working_dir.mkdir()
-    reviewer = runner.Role(cli="claude", model="review-model", session_id="review-session")
+    planner = runner.Role(cli="claude", model="review-model", session_id="review-session")
     implementor = runner.Role(cli="codex", model="implement-model", session_id="implement-session")
     started_topic = runner.Topic(
         topic="widget",
@@ -474,7 +474,7 @@ def test_prepare_protects_a_started_cycle_without_plan_attempts(
         feedback_cycle=None,
         implementation_attempt=2 if next_turn == "review" else None,
         working_dir=working_dir,
-        reviewer=reviewer,
+        planner=planner,
         implementor=implementor,
     )
     runner.save_topic(topic_dir, started_topic)
@@ -496,7 +496,7 @@ def test_prepare_protects_a_started_cycle_without_plan_attempts(
         next_turn="plan",
         specifications_cycle=2,
         working_dir=working_dir,
-        reviewer=reviewer,
+        planner=planner,
         implementor=implementor,
     )
 
@@ -560,7 +560,7 @@ def test_prepare_refuses_an_unrecorded_next_directory_without_recording(
         specifications_cycle=1,
         implementation_attempt=1,
         working_dir=working_dir,
-        reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
+        planner=runner.Role("claude", "model-r", session_id="rev-1"),
         implementor=runner.Role("codex", "model-i", session_id="imp-1"),
     )
     runner.save_topic(topic_dir, accepted_topic)
@@ -649,7 +649,7 @@ def test_prepare_preserves_an_earlier_brief_when_a_temporary_name_is_occupied(
     topic_dir.mkdir(parents=True)
     working_dir = root_dir / "work tree"
     working_dir.mkdir(exist_ok=True)
-    reviewer = runner.Role("claude", "model-r", session_id="rev-1")
+    planner = runner.Role("claude", "model-r", session_id="rev-1")
     implementor = runner.Role("codex", "model-i", session_id="imp-1")
     accepted_topic = runner.Topic(
         topic="widget",
@@ -658,7 +658,7 @@ def test_prepare_preserves_an_earlier_brief_when_a_temporary_name_is_occupied(
         specifications_cycle=1,
         implementation_attempt=1,
         working_dir=working_dir,
-        reviewer=reviewer,
+        planner=planner,
         implementor=implementor,
     )
     runner.save_topic(topic_dir, accepted_topic)
@@ -682,7 +682,7 @@ def test_prepare_preserves_an_earlier_brief_when_a_temporary_name_is_occupied(
         next_turn="plan",
         specifications_cycle=2,
         working_dir=working_dir,
-        reviewer=reviewer,
+        planner=planner,
         implementor=implementor,
     )
 
@@ -774,10 +774,10 @@ def test_prepare_reports_invalid_manifest_values(
         ("specifications_cycle", 1),
         ("feedback_cycle", 1),
         ("working_dir", "relative"),
-        ("reviewer", None),
-        ("reviewer.cli", "other"),
-        ("reviewer.model", " "),
-        ("reviewer.session_id", 123),
+        ("planner", None),
+        ("planner.cli", "other"),
+        ("planner.model", " "),
+        ("planner.session_id", 123),
         ("implementation_attempt", True),
     ],
 )
@@ -804,7 +804,7 @@ def test_invalid_new_plan_preserves_history(
         next_turn="plan",
         specifications_cycle=2,
         working_dir=working_dir,
-        reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
+        planner=runner.Role("claude", "model-r", session_id="rev-1"),
         implementor=runner.Role("claude", "model-i", session_id="imp-1"),
     )
     runner.save_topic(topic_dir, valid_topic)
@@ -856,9 +856,9 @@ def test_blank_working_dir_is_refused_before_pinning(
         "widget",
         "--working-dir",
         bad_working_dir,
-        "--reviewer-cli",
+        "--planner-cli",
         "claude",
-        "--reviewer-model",
+        "--planner-model",
         "model-r",
         "--implementor-cli",
         "claude",
@@ -882,7 +882,7 @@ def test_prepare_advances_from_both_terminal_states(
     topic_dir.mkdir(parents=True)
     working_dir = root_dir / "work tree"
     working_dir.mkdir()
-    reviewer = runner.Role(cli="claude", model="review-model", session_id="review-session")
+    planner = runner.Role(cli="claude", model="review-model", session_id="review-session")
     implementor = runner.Role(cli="codex", model="implement-model", session_id="implement-session")
     finished_topic = runner.Topic(
         topic="widget",
@@ -892,7 +892,7 @@ def test_prepare_advances_from_both_terminal_states(
         feedback_cycle=None,
         implementation_attempt=1,
         working_dir=working_dir,
-        reviewer=reviewer,
+        planner=planner,
         implementor=implementor,
     )
     runner.save_topic(topic_dir, finished_topic)
@@ -907,7 +907,7 @@ def test_prepare_advances_from_both_terminal_states(
         next_turn="plan",
         specifications_cycle=3,
         working_dir=working_dir,
-        reviewer=reviewer,
+        planner=planner,
         implementor=implementor,
     )
 
@@ -929,7 +929,7 @@ def test_prepare_numbers_past_ninety_nine(
             specifications_cycle=99,
             implementation_attempt=1,
             working_dir=working_dir,
-            reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
+            planner=runner.Role("claude", "model-r", session_id="rev-1"),
             implementor=runner.Role("codex", "model-i", session_id="imp-1"),
         ),
     )
@@ -976,7 +976,7 @@ def test_save_and_load_topic_round_trip_every_field(tmp_path: Path) -> None:
         feedback_cycle=3,
         implementation_attempt=7,
         working_dir=working_dir,
-        reviewer=runner.Role(cli="claude", model="review-model", session_id="review-session"),
+        planner=runner.Role(cli="claude", model="review-model", session_id="review-session"),
         implementor=runner.Role(cli="codex", model="implement-model", session_id="implement-session"),
     )
 
@@ -985,7 +985,7 @@ def test_save_and_load_topic_round_trip_every_field(tmp_path: Path) -> None:
     assert runner.load_topic(topic_dir) == topic
     raw_topic = json.loads((topic_dir / "topic.json").read_text())
     assert raw_topic["working_dir"] == str(working_dir)
-    assert raw_topic["reviewer"] == {
+    assert raw_topic["planner"] == {
         "cli": "claude",
         "model": "review-model",
         "session_id": "review-session",
@@ -1430,7 +1430,7 @@ def _child_trap_sigterm(group_path_str: str, ready_path_str: str, trapped_path_s
 
 def _build_helper_command(function_name: str, *arguments: str) -> list[str]:
     test_dir = str(Path(__file__).resolve().parent)
-    code = f"import sys; sys.path.insert(0, {test_dir!r}); import test_run_implementor_reviewer_loop as mod; mod.{function_name}(*sys.argv[1:])"
+    code = f"import sys; sys.path.insert(0, {test_dir!r}); import test_run_planner_implementor_loop as mod; mod.{function_name}(*sys.argv[1:])"
     return [sys.executable, "-c", code, *arguments]
 
 
@@ -1805,7 +1805,7 @@ def test_oversized_integer_in_native_stream_does_not_traceback(
     agents = ExternalAgents(monkeypatch, topic_dir)
     huge_line = f'{{"type": "unrelated", "value": {"9" * (limit + 10)}}}\n'.encode("utf-8")
     agents.queue(AgentOutcome(stdout=huge_line))
-    status = runner.main(build_run_arguments(working_dir, reviewer_cli="claude"))
+    status = runner.main(build_run_arguments(working_dir, planner_cli="claude"))
     stderr = capfd.readouterr().err
     assert status == 1
     assert "Traceback" not in stderr
@@ -2140,9 +2140,9 @@ def test_pi_rejects_permission_bypass() -> None:
     role = runner.Role(cli="pi", model="model-a")
 
     with pytest.raises(runner.RunnerError) as raised:
-        runner.check_bypass_supported("reviewer", role, True)
+        runner.check_bypass_supported("planner", role, True)
 
-    assert "--reviewer-bypass-permissions" in str(raised.value)
+    assert "--planner-bypass-permissions" in str(raised.value)
     assert "no native approval-bypass flag" in str(raised.value)
 
 
@@ -2175,15 +2175,15 @@ def arrange_session_topic(
     model: str = "model-a",
 ) -> runner.Topic:
     role = runner.Role(cli=cli, model=model, session_id=session_id)
-    other_reviewer = runner.Role(cli="claude", model="model-r", session_id="reviewer-established")
+    other_planner = runner.Role(cli="claude", model="model-r", session_id="planner-established")
     other_implementor = runner.Role(cli="claude", model="model-i")
     topic = runner.Topic(
         topic="widget",
         current_cycle=1,
-        next_turn="plan" if role_name == "reviewer" else "implement",
+        next_turn="plan" if role_name == "planner" else "implement",
         specifications_cycle=1,
         working_dir=working_dir,
-        reviewer=role if role_name == "reviewer" else other_reviewer,
+        planner=role if role_name == "planner" else other_planner,
         implementor=role if role_name == "implementor" else other_implementor,
     )
     runner.save_topic(topic_dir, topic)
@@ -2540,7 +2540,7 @@ def test_unusable_create_chat_output_names_the_helper_files(
     -> read_created_chat_id (real: validate the retained chat stdout).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
-    arrange_session_topic(topic_dir, working_dir, "agent", role_name="reviewer")
+    arrange_session_topic(topic_dir, working_dir, "agent", role_name="planner")
     if chat_stdout is None:
         outcome = AgentOutcome(exit_status=1, stdout=b"")
     elif chat_stdout == b"<uuid>\n<uuid>\n":
@@ -2552,14 +2552,14 @@ def test_unusable_create_chat_output_names_the_helper_files(
 
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
-            run_role_session(topic_dir, attempt, session.invocation, role_name="reviewer")
+            run_role_session(topic_dir, attempt, session.invocation, role_name="planner")
 
     message = str(raised.value)
     assert str(attempt.chat_stdout_path) in message
     assert str(attempt.chat_stderr_path) in message
     assert str(attempt.transcript_path) not in message
     assert len(agents.requests) == 1
-    assert load_session_id(topic_dir, "reviewer") is None
+    assert load_session_id(topic_dir, "planner") is None
 
 
 def test_roles_keep_separate_sessions_across_reload(
@@ -2573,7 +2573,7 @@ def test_roles_keep_separate_sessions_across_reload(
     test
     -> ExternalAgents (substituted for spawn_process: replay arranged native records
        through the real cat, so the real stream pump stays in test)
-    -> run_session for the reviewer and then the implementor (real: behaviour under test).
+    -> run_session for the planner and then the implementor (real: behaviour under test).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     topic = runner.Topic(
@@ -2582,7 +2582,7 @@ def test_roles_keep_separate_sessions_across_reload(
         next_turn="plan",
         specifications_cycle=1,
         working_dir=working_dir,
-        reviewer=runner.Role(cli="claude", model="review-model"),
+        planner=runner.Role(cli="claude", model="review-model"),
         implementor=runner.Role(cli="codex", model="implement-model"),
     )
     runner.save_topic(topic_dir, topic)
@@ -2593,12 +2593,12 @@ def test_roles_keep_separate_sessions_across_reload(
             topic_dir,
             allocate_session_attempt(topic_dir, "plan"),
             session.invocation,
-            role_name="reviewer",
+            role_name="planner",
         )
     with active_session() as session:
         run_role_session(topic_dir, allocate_session_attempt(topic_dir), session.invocation)
 
-    assert load_session_id(topic_dir, "reviewer") == read_option_value(agents.requests[0].command, "--session-id")
+    assert load_session_id(topic_dir, "planner") == read_option_value(agents.requests[0].command, "--session-id")
     assert load_session_id(topic_dir) == "codex-thread-7"
     assert "review-model" in agents.requests[0].command
     assert "implement-model" in agents.requests[1].command
@@ -2806,11 +2806,11 @@ def test_pi_success_without_file_stays_pending(
     plan_writes = ((cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME, "Implement the widget.\n"),)
     agents.queue(AgentOutcome(creates_pi_session=False, writes=plan_writes))
 
-    first_status = runner.main(build_run_arguments(working_dir, reviewer_cli="pi"))
+    first_status = runner.main(build_run_arguments(working_dir, planner_cli="pi"))
 
     saved = runner.load_topic(topic_dir)
     assert first_status == 1
-    assert (saved.next_turn, saved.reviewer.session_id) == ("plan", None)
+    assert (saved.next_turn, saved.planner.session_id) == ("plan", None)
     assert agents.turns() == ["plan"]
 
     queue_successful_cycle(agents, cycle_dir)
@@ -2887,13 +2887,13 @@ def test_invalid_native_evidence_cannot_advance(
     if cli == "agent":
         agents.queue(AgentOutcome())
     agents.queue(AgentOutcome(stdout=build_records, writes=plan_writes))
-    status = runner.main(build_run_arguments(working_dir, reviewer_cli=cli))
+    status = runner.main(build_run_arguments(working_dir, planner_cli=cli))
     stderr = capfd.readouterr().err
-    assert status == 1 and "Traceback" not in stderr and cli in stderr and "reviewer" in stderr
+    assert status == 1 and "Traceback" not in stderr and cli in stderr and "planner" in stderr
     saved = runner.load_topic(topic_dir)
     assert saved.next_turn == "plan"
     if cli != "agent":
-        assert saved.reviewer.session_id not in ("wrong-id", "thread-b", "   ")
+        assert saved.planner.session_id not in ("wrong-id", "thread-b", "   ")
     assert agents.turns() == ["plan"]
 
 
@@ -2903,7 +2903,7 @@ def arrange_turn_topic(
     next_turn: runner.Progress,
     **fields: object,
 ) -> runner.Topic:
-    reviewer_id = None if next_turn == "plan" else "rev-session"
+    planner_id = None if next_turn == "plan" else "rev-session"
     needs_implementor = next_turn in ("review", "accepted", "rejected") or fields.get("feedback_cycle") is not None
     implementor_id = "imp-session" if needs_implementor else None
     topic = runner.Topic(
@@ -2912,7 +2912,7 @@ def arrange_turn_topic(
         next_turn=next_turn,
         specifications_cycle=1,
         working_dir=working_dir,
-        reviewer=runner.Role("claude", "model-r", session_id=reviewer_id),
+        planner=runner.Role("claude", "model-r", session_id=planner_id),
         implementor=runner.Role("claude", "model-i", session_id=implementor_id),
     )
     topic = replace(topic, **fields)
@@ -3052,7 +3052,7 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
     working_dir: Path,
     verdict: str,
 ) -> None:
-    """Send the reviewer one handoff naming this cycle's inputs and implement evidence.
+    """Send the planner one handoff naming this cycle's inputs and implement evidence.
 
     Relevant call order:
     test
@@ -3406,7 +3406,7 @@ def test_plan_handoff_asks_only_for_the_implementor_prompt(
     topic_dir: Path,
     working_dir: Path,
 ) -> None:
-    """Send the reviewer a plan handoff that reads the brief and writes one prompt.
+    """Send the planner a plan handoff that reads the brief and writes one prompt.
 
     Relevant call order:
     test
@@ -3445,11 +3445,11 @@ def create_prepared_topic(root_dir: Path) -> Path:
 def build_run_arguments(
     working_dir: Path | None,
     *,
-    reviewer_cli: str = "claude",
-    reviewer_model: str = "review-model",
+    planner_cli: str = "claude",
+    planner_model: str = "review-model",
     implementor_cli: str = "claude",
     implementor_model: str = "implement-model",
-    reviewer_bypass: bool = False,
+    planner_bypass: bool = False,
     implementor_bypass: bool = False,
     max_cycles: int | str | None = None,
 ) -> list[str]:
@@ -3459,17 +3459,17 @@ def build_run_arguments(
     if working_dir is not None:
         arguments += ["--working-dir", str(working_dir)]
     arguments += [
-        "--reviewer-cli",
-        reviewer_cli,
-        "--reviewer-model",
-        reviewer_model,
+        "--planner-cli",
+        planner_cli,
+        "--planner-model",
+        planner_model,
         "--implementor-cli",
         implementor_cli,
         "--implementor-model",
         implementor_model,
     ]
-    if reviewer_bypass:
-        arguments.append("--reviewer-bypass-permissions")
+    if planner_bypass:
+        arguments.append("--planner-bypass-permissions")
     if implementor_bypass:
         arguments.append("--implementor-bypass-permissions")
     return arguments
@@ -3604,7 +3604,7 @@ def test_run_without_a_topic_refuses_before_creating_the_cycles_directory(
         "working dir missing",
         "invalid cli",
         "blank model",
-        "reviewer pi bypass",
+        "planner pi bypass",
         "implementor pi bypass",
         "missing brief",
         "blank brief",
@@ -3645,12 +3645,12 @@ def test_first_use_refusals_pin_nothing_and_a_corrected_command_succeeds(
         case "working dir missing":
             arguments = build_run_arguments(root_dir / "missing work tree")
         case "invalid cli":
-            arguments = build_run_arguments(working_dir, reviewer_cli="unknown")
+            arguments = build_run_arguments(working_dir, planner_cli="unknown")
         case "blank model":
-            arguments = build_run_arguments(working_dir, reviewer_model="   ")
-        case "reviewer pi bypass":
-            arguments = build_run_arguments(working_dir, reviewer_cli="pi", reviewer_bypass=True)
-            corrected_arguments = build_run_arguments(working_dir, reviewer_cli="pi")
+            arguments = build_run_arguments(working_dir, planner_model="   ")
+        case "planner pi bypass":
+            arguments = build_run_arguments(working_dir, planner_cli="pi", planner_bypass=True)
+            corrected_arguments = build_run_arguments(working_dir, planner_cli="pi")
         case "implementor pi bypass":
             arguments = build_run_arguments(working_dir, implementor_cli="pi", implementor_bypass=True)
             corrected_arguments = build_run_arguments(working_dir, implementor_cli="pi")
@@ -3665,7 +3665,7 @@ def test_first_use_refusals_pin_nothing_and_a_corrected_command_succeeds(
     assert agents.requests == []
     loaded_topic = runner.load_topic(topic_dir)
     assert loaded_topic.working_dir is None
-    assert loaded_topic.reviewer is None
+    assert loaded_topic.planner is None
     assert loaded_topic.implementor is None
 
     if failure in ("missing brief", "blank brief"):
@@ -3690,7 +3690,7 @@ def test_first_launch_pins_configuration_and_a_bare_rerun_resumes_it(
     test
     -> ExternalAgents (substituted for spawn_process: replay each arranged turn and
        fail the first plan after writing a valid-looking implementor prompt)
-    -> main with every configuration option and a reviewer bypass (real: first use)
+    -> main with every configuration option and a planner bypass (real: first use)
     -> pin_configuration (real: one save) -> run_cycle (real) -> execute_turn (real)
     -> main again with configuration options (real: launch nothing)
     -> main with a bare rerun (real: reuse the pinned configuration without bypass).
@@ -3713,7 +3713,7 @@ def test_first_launch_pins_configuration_and_a_bare_rerun_resumes_it(
         )
     )
 
-    first_status = runner.main(build_run_arguments(working_dir, reviewer_bypass=True))
+    first_status = runner.main(build_run_arguments(working_dir, planner_bypass=True))
 
     assert first_status == 1
     capfd.readouterr()
@@ -3721,9 +3721,9 @@ def test_first_launch_pins_configuration_and_a_bare_rerun_resumes_it(
     assert "--permission-mode" in first_plan_request.command
     loaded_topic = runner.load_topic(topic_dir)
     assert loaded_topic.working_dir == working_dir
-    assert loaded_topic.reviewer.cli == "claude"
-    assert loaded_topic.reviewer.model == "review-model"
-    assert loaded_topic.reviewer.session_id is not None
+    assert loaded_topic.planner.cli == "claude"
+    assert loaded_topic.planner.model == "review-model"
+    assert loaded_topic.planner.session_id is not None
     assert loaded_topic.implementor.cli == "claude"
     assert loaded_topic.implementor.model == "implement-model"
     assert loaded_topic.next_turn == "plan"
@@ -3731,7 +3731,7 @@ def test_first_launch_pins_configuration_and_a_bare_rerun_resumes_it(
     assert "bypass" not in manifest_text.lower()
 
     requests_before_refusal = len(agents.requests)
-    refused_status = runner.main(build_run_arguments(working_dir, reviewer_model="another-model"))
+    refused_status = runner.main(build_run_arguments(working_dir, planner_model="another-model"))
 
     refused_stderr = capfd.readouterr().err
     assert refused_status == 1
@@ -3750,7 +3750,7 @@ def test_first_launch_pins_configuration_and_a_bare_rerun_resumes_it(
         assert "bypassPermissions" not in request.command
     retry_plan_request = agents.requests[requests_before_refusal]
     assert read_option_value(retry_plan_request.command, "--model") == "review-model"
-    assert read_option_value(retry_plan_request.command, "--resume") == loaded_topic.reviewer.session_id
+    assert read_option_value(retry_plan_request.command, "--resume") == loaded_topic.planner.session_id
     assert "bypass" not in manifest_path.read_text().lower()
 
 
@@ -3928,7 +3928,7 @@ def test_pi_failed_reply_with_zero_exit_leaves_its_turn_pending(
         )
     )
 
-    first_status = runner.main(build_run_arguments(working_dir, reviewer_cli="pi"))
+    first_status = runner.main(build_run_arguments(working_dir, planner_cli="pi"))
 
     first_stderr = capfd.readouterr().err
     assert first_status == 1
@@ -3940,13 +3940,13 @@ def test_pi_failed_reply_with_zero_exit_leaves_its_turn_pending(
     assert not list(cycle_dir.glob("implement-*"))
     assert (cycle_dir / "plan-01.jsonl").read_bytes() == native_records(
         "pi",
-        loaded_topic.reviewer.session_id,
+        loaded_topic.planner.session_id,
         working_dir,
         "failed",
     )
 
 
-@pytest.mark.parametrize("active", ["reviewer create-chat", "implement turn"])
+@pytest.mark.parametrize("active", ["planner create-chat", "implement turn"])
 def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
     monkeypatch: pytest.MonkeyPatch,
     root_dir: Path,
@@ -3978,7 +3978,7 @@ def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
     agents = ExternalAgents(monkeypatch, topic_dir)
     implementor_prompt_path = cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
     stdout_capture: CapturedBinaryStdout | None = None
-    if active == "reviewer create-chat":
+    if active == "planner create-chat":
         agents.queue(AgentOutcome(hold_open_path=fifo_path))
 
         def hold_fifo_and_signal() -> None:
@@ -4012,7 +4012,7 @@ def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
 
     helper = BackgroundThread(hold_fifo_and_signal)
     try:
-        first_status = runner.main(build_run_arguments(working_dir, reviewer_cli="agent"))
+        first_status = runner.main(build_run_arguments(working_dir, planner_cli="agent"))
     finally:
         if stdout_capture is not None:
             stdout_capture.restore()
@@ -4027,11 +4027,11 @@ def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
     with runner.lock_topic(topic_dir):
         pass
     loaded_topic = runner.load_topic(topic_dir)
-    if active == "reviewer create-chat":
+    if active == "planner create-chat":
         create_chat_attempt = runner.Attempt(cycle_dir, "plan", 1)
         assert create_chat_attempt.chat_stdout_path.is_file()
         assert create_chat_attempt.chat_stderr_path.is_file()
-        assert loaded_topic.reviewer.session_id is None
+        assert loaded_topic.planner.session_id is None
         assert loaded_topic.next_turn == "plan"
         assert [request.handoff for request in agents.requests] == [None]
         agents.queue(AgentOutcome())
@@ -4213,7 +4213,7 @@ def test_disconnected_readers_do_not_change_an_accepted_run(
 
     Relevant call order:
     test
-    -> ExternalAgents (substituted for spawn_process: replay an agent reviewer and a
+    -> ExternalAgents (substituted for spawn_process: replay an agent planner and a
        Codex implementor through the real cat)
     -> main with sys.stdout and sys.stderr over real pipes whose selected readers are
        closed (real: pin configuration and run every turn)
@@ -4233,7 +4233,7 @@ def test_disconnected_readers_do_not_change_an_accepted_run(
     sys.stdout = stdout_wrapper
     sys.stderr = stderr_wrapper
     try:
-        status = runner.main(build_run_arguments(working_dir, reviewer_cli="agent", implementor_cli="codex"))
+        status = runner.main(build_run_arguments(working_dir, planner_cli="agent", implementor_cli="codex"))
     finally:
         sys.stdout = original_stdout
         sys.stderr = original_stderr
@@ -4417,7 +4417,7 @@ def test_rejected_work_survives_interrupted_continuation(
     assert_attempt_files_unchanged(cycle_02_dir, interrupted_snapshot)
     loaded_topic = runner.load_topic(topic_dir)
     assert loaded_topic.next_turn == "accepted"
-    assert loaded_topic.reviewer.session_id == interrupted_topic.reviewer.session_id
+    assert loaded_topic.planner.session_id == interrupted_topic.planner.session_id
     assert loaded_topic.implementor.session_id == interrupted_topic.implementor.session_id
 
 
@@ -4517,7 +4517,7 @@ def test_recorded_continuation_with_missing_directory_resumes_from_confirmed_rej
     assert not (cycle_02_dir / runner.SPECIFICATIONS_FILENAME).exists()
     assert list(cycle_02_dir.glob("plan-*")) == []
     loaded_topic = runner.load_topic(topic_dir)
-    assert loaded_topic.reviewer.session_id == rejected_topic.reviewer.session_id
+    assert loaded_topic.planner.session_id == rejected_topic.planner.session_id
     assert loaded_topic.implementor.session_id == rejected_topic.implementor.session_id
 
 
@@ -4569,7 +4569,7 @@ def test_default_budget_stops_after_five_rejections_and_a_fresh_run_resumes(
     assert not (cycle_06_dir / runner.SPECIFICATIONS_FILENAME).exists()
     resumed_topic = runner.load_topic(topic_dir)
     assert resumed_topic.current_cycle == 6
-    assert resumed_topic.reviewer.session_id == exhausted_topic.reviewer.session_id
+    assert resumed_topic.planner.session_id == exhausted_topic.planner.session_id
     assert resumed_topic.implementor.session_id == exhausted_topic.implementor.session_id
 
 
@@ -4714,7 +4714,7 @@ def test_prepare_after_a_finished_or_abandoned_cycle_plans_anew_in_the_same_sess
     assert prepared_topic.current_cycle == new_cycle_number
     assert prepared_topic.specifications_cycle == new_cycle_number
     assert prepared_topic.feedback_cycle is None
-    assert prepared_topic.reviewer.session_id == finished_topic.reviewer.session_id
+    assert prepared_topic.planner.session_id == finished_topic.planner.session_id
     assert prepared_topic.implementor.session_id == finished_topic.implementor.session_id
     second_specifications_path.write_text("# The new brief\n")
     queue_successful_cycle(agents, new_cycle_dir)
@@ -4729,7 +4729,7 @@ def test_prepare_after_a_finished_or_abandoned_cycle_plans_anew_in_the_same_sess
     assert implement_request.handoff["read_paths"]["instructions_path"] == str(
         new_cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
     )
-    assert read_option_value(plan_request.command, "--resume") == finished_topic.reviewer.session_id
+    assert read_option_value(plan_request.command, "--resume") == finished_topic.planner.session_id
     assert read_option_value(implement_request.command, "--resume") == finished_topic.implementor.session_id
 
 
@@ -4885,7 +4885,7 @@ def test_prepare_new_brief_ignores_unreadable_terminal_cycle(
             specifications_cycle=1,
             implementation_attempt=1,
             working_dir=working_dir,
-            reviewer=runner.Role("claude", "model-r", session_id="rev-1"),
+            planner=runner.Role("claude", "model-r", session_id="rev-1"),
             implementor=runner.Role("codex", "model-i", session_id="imp-1"),
         ),
     )
@@ -4923,15 +4923,15 @@ def test_installed_skill_link_runs_its_companion(root_dir: Path) -> None:
         timeout=10,
     )
 
-    linked_dir = cursor_home_dir / "skills" / "run-implementor-reviewer-loop"
+    linked_dir = cursor_home_dir / "skills" / "run-planner-implementor-loop"
     assert installation.returncode == 0
     assert linked_dir.is_symlink()
     assert linked_dir.resolve() == SKILL_DIR
-    assert front_matter_name(linked_dir / "SKILL.md") == "run-implementor-reviewer-loop"
+    assert front_matter_name(linked_dir / "SKILL.md") == "run-planner-implementor-loop"
 
     environment = os.environ.copy()
     environment["AGENTS_REPO_ROOT"] = str(root_dir)
-    linked_runner_path = linked_dir / "run_implementor_reviewer_loop.py"
+    linked_runner_path = linked_dir / "run_planner_implementor_loop.py"
 
     prepare_help = invoke(linked_runner_path, environment, "prepare", "--help")
     run_help = invoke(linked_runner_path, environment, "run", "--help")

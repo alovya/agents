@@ -20,7 +20,7 @@ from types import FrameType
 from typing import Any, BinaryIO, Literal, NoReturn, cast, get_args
 
 CliName = Literal["agent", "pi", "codex", "claude"]
-RoleName = Literal["reviewer", "implementor"]
+RoleName = Literal["planner", "implementor"]
 Progress = Literal["plan", "implement", "review", "accepted", "rejected"]
 TurnName = Literal["plan", "implement", "review"]
 
@@ -42,14 +42,14 @@ PROCESS_GROUP_POLL_SECONDS = 0.01
 RESIDUAL_DRAIN_TIMEOUT_SECONDS = 2.0
 MAX_DIAGNOSTIC_LENGTH = 1000
 TURN_ROLES: dict[TurnName, RoleName] = {
-    "plan": "reviewer",
+    "plan": "planner",
     "implement": "implementor",
-    "review": "reviewer",
+    "review": "planner",
 }
 CONFIGURATION_OPTION_NAMES = (
     "working_dir",
-    "reviewer_cli",
-    "reviewer_model",
+    "planner_cli",
+    "planner_model",
     "implementor_cli",
     "implementor_model",
 )
@@ -71,7 +71,7 @@ class Topic:
     feedback_cycle: int | None = None
     implementation_attempt: int | None = None
     working_dir: Path | None = None
-    reviewer: Role | None = None
+    planner: Role | None = None
     implementor: Role | None = None
 
 
@@ -162,15 +162,15 @@ def deserialise_topic(raw_topic: Any, expected_topic: str) -> Topic:
             f"implementation_attempt must be null for next_turn {next_turn!r}, got {implementation_attempt!r}."
         )
     raw_working_dir = raw_topic["working_dir"]
-    reviewer = deserialise_role(raw_topic["reviewer"], "reviewer")
+    planner = deserialise_role(raw_topic["planner"], "planner")
     implementor = deserialise_role(raw_topic["implementor"], "implementor")
-    config_fields = (raw_working_dir, reviewer, implementor)
+    config_fields = (raw_working_dir, planner, implementor)
     if all(value is None for value in config_fields):
         if next_turn != "plan":
             raise ValueError(f"configuration is required for next_turn {next_turn!r}.")
         working_dir = None
     elif any(value is None for value in config_fields):
-        raise ValueError("working_dir, reviewer and implementor must be all null or all set.")
+        raise ValueError("working_dir, planner and implementor must be all null or all set.")
     else:
         if (
             not isinstance(raw_working_dir, str)
@@ -179,9 +179,9 @@ def deserialise_topic(raw_topic: Any, expected_topic: str) -> Topic:
         ):
             raise ValueError(f"working_dir must be an absolute path string, got {raw_working_dir!r}.")
         working_dir = Path(raw_working_dir)
-        assert reviewer is not None and implementor is not None
-        if next_turn != "plan" and reviewer.session_id is None:
-            raise ValueError("reviewer.session_id is required after planning.")
+        assert planner is not None and implementor is not None
+        if next_turn != "plan" and planner.session_id is None:
+            raise ValueError("planner.session_id is required after planning.")
         if (
             next_turn in ("review", "accepted", "rejected") or feedback_cycle is not None
         ) and implementor.session_id is None:
@@ -194,7 +194,7 @@ def deserialise_topic(raw_topic: Any, expected_topic: str) -> Topic:
         feedback_cycle=feedback_cycle,
         implementation_attempt=implementation_attempt,
         working_dir=working_dir,
-        reviewer=reviewer,
+        planner=planner,
         implementor=implementor,
     )
 
@@ -213,7 +213,7 @@ def save_topic(topic_dir: Path, topic: Topic) -> None:
         "feedback_cycle": topic.feedback_cycle,
         "implementation_attempt": topic.implementation_attempt,
         "working_dir": None if topic.working_dir is None else str(topic.working_dir),
-        "reviewer": serialise_role(topic.reviewer),
+        "planner": serialise_role(topic.planner),
         "implementor": serialise_role(topic.implementor),
     }
     temporary_file = tempfile.NamedTemporaryFile(dir=topic_dir, mode="w", encoding="utf-8", delete=False)
@@ -497,7 +497,7 @@ class Invocation:
 
 @dataclass(frozen=True)
 class Permissions:
-    reviewer: bool = False
+    planner: bool = False
     implementor: bool = False
 
 
@@ -1238,7 +1238,7 @@ def run_session(
     bypass_permissions: bool,
     invocation: Invocation,
 ) -> None:
-    role = topic.reviewer if role_name == "reviewer" else topic.implementor
+    role = topic.planner if role_name == "planner" else topic.implementor
     assert role is not None and topic.working_dir is not None
     check_bypass_supported(role_name, role, bypass_permissions)
     working_dir = topic.working_dir
@@ -1274,7 +1274,7 @@ SHARED_PROMPT_RULES = (
     "In the topic directory that holds the handoff, write only the paths listed in "
     "write_paths and treat everything else there (manifest, lock, logs, handoffs, "
     "inputs and earlier cycles) as read-only. Only the implementor edits files under "
-    "working_dir, and the reviewer never does. Identify and preserve pre-existing "
+    "working_dir, and the planner never does. Identify and preserve pre-existing "
     "edits. Commits, pushes, branch changes and pull-request operations are permitted "
     "only when the specifications at specifications_path explicitly authorise them, "
     "and an authorisation in earlier specifications does not carry over to newer "
@@ -1439,7 +1439,7 @@ def execute_turn(
     }
     attempt.handoff_path.write_text(json.dumps(handoff) + "\n")
     role_name = TURN_ROLES[turn]
-    role = topic.reviewer if role_name == "reviewer" else topic.implementor
+    role = topic.planner if role_name == "planner" else topic.implementor
     assert role is not None
     invocation.live_output.report(
         f"{topic.topic} cycle {topic.current_cycle}: {attempt.turn} attempt {attempt.number:02d} via {role.cli}"
@@ -1483,22 +1483,22 @@ def pin_configuration(
         working_dir = Path(arguments.working_dir).resolve()
         if not working_dir.is_dir():
             raise RunnerError(f"Working directory {working_dir} does not exist or is not a directory")
-        reviewer = Role(
-            cli=parse_cli(arguments.reviewer_cli, "--reviewer-cli"),
-            model=parse_model(arguments.reviewer_model, "--reviewer-model"),
+        planner = Role(
+            cli=parse_cli(arguments.planner_cli, "--planner-cli"),
+            model=parse_model(arguments.planner_model, "--planner-model"),
         )
         implementor = Role(
             cli=parse_cli(arguments.implementor_cli, "--implementor-cli"),
             model=parse_model(arguments.implementor_model, "--implementor-model"),
         )
-        pinned = replace(topic, working_dir=working_dir, reviewer=reviewer, implementor=implementor)
-        check_bypass_supported("reviewer", reviewer, permissions.reviewer)
+        pinned = replace(topic, working_dir=working_dir, planner=planner, implementor=implementor)
+        check_bypass_supported("planner", planner, permissions.planner)
         check_bypass_supported("implementor", implementor, permissions.implementor)
         check_turn_inputs(topic_dir, pinned)
     except RunnerError as error:
         raise RunnerError(f"{error}; configuration not pinned") from error
     topic.working_dir = working_dir
-    topic.reviewer = reviewer
+    topic.planner = planner
     topic.implementor = implementor
     save_topic(topic_dir, topic)
 
@@ -1584,25 +1584,25 @@ def run_run_command(topic_dir: Path, arguments: argparse.Namespace, live_output:
                         f"run prepare --topic {topic.topic!r} to prepare new specifications"
                     )
                 permissions = Permissions(
-                    reviewer=arguments.reviewer_bypass_permissions,
+                    planner=arguments.planner_bypass_permissions,
                     implementor=arguments.implementor_bypass_permissions,
                 )
                 if topic.working_dir is None:
                     pin_configuration(topic_dir, topic, arguments, permissions)
                     invocation.cancellation.raise_if_requested()
                 else:
-                    assert topic.reviewer is not None and topic.implementor is not None
+                    assert topic.planner is not None and topic.implementor is not None
                     if any(getattr(arguments, name) is not None for name in CONFIGURATION_OPTION_NAMES):
                         raise RunnerError(
                             f"Topic {topic.topic!r} already pinned working dir "
-                            f"{topic.working_dir}, reviewer {topic.reviewer.cli} model "
-                            f"{topic.reviewer.model}, implementor {topic.implementor.cli} "
+                            f"{topic.working_dir}, planner {topic.planner.cli} model "
+                            f"{topic.planner.model}, implementor {topic.implementor.cli} "
                             f"model {topic.implementor.model}; "
                             "rerun without configuration options."
                         )
                     if not topic.working_dir.is_dir():
                         raise RunnerError(f"Working directory {topic.working_dir} does not exist or is not a directory")
-                    check_bypass_supported("reviewer", topic.reviewer, permissions.reviewer)
+                    check_bypass_supported("planner", topic.planner, permissions.planner)
                     check_bypass_supported("implementor", topic.implementor, permissions.implementor)
                 return run_topic(topic_dir, topic, permissions, max_cycles, invocation)
             finally:
@@ -1617,7 +1617,7 @@ class ArgumentParser(argparse.ArgumentParser):
 
 
 def build_argument_parser() -> ArgumentParser:
-    parser = ArgumentParser(description="Prepare and run implementor/reviewer cycles.")
+    parser = ArgumentParser(description="Prepare and run planner/implementor loops.")
     commands = parser.add_subparsers(dest="command", required=True)
     prepare_parser = commands.add_parser("prepare", help="Prepare the next cycle directory for a topic.")
     prepare_parser.add_argument("--topic", required=True)
@@ -1627,13 +1627,13 @@ def build_argument_parser() -> ArgumentParser:
     run_parser.add_argument("--max-cycles", default=str(DEFAULT_MAX_CYCLES))
     for option in (
         "--working-dir",
-        "--reviewer-cli",
-        "--reviewer-model",
+        "--planner-cli",
+        "--planner-model",
         "--implementor-cli",
         "--implementor-model",
     ):
         run_parser.add_argument(option)
-    run_parser.add_argument("--reviewer-bypass-permissions", action="store_true")
+    run_parser.add_argument("--planner-bypass-permissions", action="store_true")
     run_parser.add_argument("--implementor-bypass-permissions", action="store_true")
     return parser
 
