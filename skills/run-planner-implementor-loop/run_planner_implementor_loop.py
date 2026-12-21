@@ -1277,15 +1277,16 @@ class TurnContract:
     instructions: str
 
 
-def format_shared_rules(topic_dir: Path, topic: Topic, contract: TurnContract) -> str:
-    if contract.write_paths:
-        allowed = ", ".join(str(path) for path in contract.write_paths.values())
-        topic_rule = f"Within {topic_dir}, write only to {allowed}."
-    else:
-        topic_rule = f"Do not write any files under {topic_dir}."
+def format_role_rules(topic_dir: Path, topic: Topic, role_name: RoleName, contract: TurnContract) -> str:
+    if role_name == "implementor":
+        return (
+            f"Do not write any files under {topic_dir}. "
+            f"Preserve pre-existing edits under {topic.working_dir}. Exit cleanly when done."
+        )
+    allowed = ", ".join(str(path) for path in contract.write_paths.values())
     return (
-        f"{topic_rule} Only the implementor may edit files under {topic.working_dir}. "
-        "Preserve pre-existing edits. Exit cleanly when done."
+        f"Within {topic_dir}, write only to {allowed}. "
+        f"Do not edit files under {topic.working_dir}. Exit cleanly when done."
     )
 
 
@@ -1492,7 +1493,7 @@ def execute_turn(
     invocation.live_output.report(
         f"{topic.topic} cycle {topic.current_cycle}: {attempt.turn} attempt {attempt.number:02d} via {role.cli}"
     )
-    prompt_parts = [contract.instructions, format_shared_rules(topic_dir, topic, contract)]
+    prompt_parts = [contract.instructions, format_role_rules(topic_dir, topic, role_name, contract)]
     if attempts_evidence:
         prompt_parts.append(format_implementation_attempts(attempts_evidence))
     prompt = "\n\n".join(prompt_parts)
