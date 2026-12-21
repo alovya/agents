@@ -398,68 +398,59 @@ def test_prepare_requires_a_non_empty_agents_repo_root(
     assert "AGENTS_REPO_ROOT" in result.stderr
 
 
-def test_prepare_records_the_first_cycle_and_prints_only_its_absolute_directory(
+def test_prepare_records_the_topic_and_prints_only_its_absolute_directory(
     invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
     root_dir: Path,
 ) -> None:
     result = invoke_prepare("widget-2")
 
     topic_dir = root_dir / ".cycles" / "widget-2"
-    expected_cycle_dir = topic_dir / "cycle-01"
     assert result.returncode == 0
-    assert result.stdout == f"{expected_cycle_dir}\n"
+    assert result.stdout == f"{topic_dir}\n"
     assert result.stderr == ""
-    assert expected_cycle_dir.is_dir()
     assert runner.load_topic(topic_dir) == runner.Topic(
         topic="widget-2",
+        current_task=1,
         current_cycle=1,
         next_turn="plan",
-        specifications_cycle=1,
     )
+    assert not (topic_dir / "task-01").exists()
+    assert not (topic_dir / "SPECIFICATIONS.md").exists()
 
 
-def test_prepare_reissues_unused_cycle_and_refuses_started_work_until_abandoned(
+def test_prepare_repeat_unpinned_preserves_bytes_and_refuses_the_removed_flag(
     invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
     root_dir: Path,
 ) -> None:
     first = invoke_prepare("widget-2")
     topic_dir = root_dir / ".cycles" / "widget-2"
-    cycle_dir = topic_dir / "cycle-01"
-    specifications_path = cycle_dir / "SPECIFICATIONS.md"
-    original = "# Review this widget\n"
-    specifications_path.write_text(original)
-    (cycle_dir / "plan-notes").mkdir()
+    specifications_path = topic_dir / "SPECIFICATIONS.md"
+    specifications_path.write_text("# Review this widget\n")
+    manifest_path = topic_dir / "topic.json"
+    manifest_bytes = manifest_path.read_bytes()
 
-    reissued = invoke_prepare("widget-2")
-    (cycle_dir / "plan-01.jsonl").write_bytes(b"")
-    refused = invoke_prepare("widget-2")
+    repeated = invoke_prepare("widget-2")
+    abandoned = invoke_prepare("widget-2", "--abandon-incomplete-cycle")
 
-    assert reissued.returncode == 0
-    assert reissued.stdout == first.stdout
-    assert refused.returncode == 1
-    assert first.stdout.strip() in refused.stderr
+    assert repeated.returncode == 0
+    assert repeated.stdout == first.stdout
+    assert repeated.stderr == ""
+    assert manifest_path.read_bytes() == manifest_bytes
+    assert specifications_path.read_text() == "# Review this widget\n"
+    assert abandoned.returncode == 1
+    assert abandoned.stdout == ""
+    assert "--abandon-incomplete-cycle" in abandoned.stderr
     assert runner.load_topic(topic_dir) == runner.Topic(
         topic="widget-2",
+        current_task=1,
         current_cycle=1,
         next_turn="plan",
-        specifications_cycle=1,
     )
-
-    replacement = invoke_prepare("widget-2", "--abandon-incomplete-cycle")
-
-    assert replacement.returncode == 0
-    assert Path(replacement.stdout.strip()) == topic_dir / "cycle-02"
-    assert specifications_path.read_text() == original
-    assert runner.load_topic(topic_dir) == runner.Topic(
-        topic="widget-2",
-        current_cycle=2,
-        next_turn="plan",
-        specifications_cycle=2,
-    )
+    assert not (topic_dir / "task-01").exists()
 
 
-@pytest.mark.parametrize("next_turn", ["implement", "review"])
-def test_prepare_protects_a_started_cycle_without_plan_attempts(
+@pytest.mark.parametrize("next_turn", ["implement", "review", "blocked", "complete"])
+def test_prepare_refuses_a_pinned_topic(
     invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
     root_dir: Path,
     next_turn: runner.Progress,
@@ -472,180 +463,138 @@ def test_prepare_protects_a_started_cycle_without_plan_attempts(
     implementor = runner.Role(cli="codex", model="implement-model", session_id="implement-session")
     started_topic = runner.Topic(
         topic="widget",
+        current_task=1,
         current_cycle=1,
         next_turn=next_turn,
-        specifications_cycle=1,
-        feedback_cycle=None,
-        implementation_attempt=2 if next_turn == "review" else None,
+        implementation_attempt=(
+            1 if next_turn in ("review", "complete") else None
+        ),
+        blocker_attempt=1 if next_turn == "blocked" else None,
         working_dir=working_dir,
         planner=planner,
-        implementor=implementor,
+        implementor=implementor if next_turn != "implement" and next_turn != "blocked" else runner.Role(
+            cli="codex", model="implement-model"
+        ),
     )
     runner.save_topic(topic_dir, started_topic)
+    manifest_before = (topic_dir / "topic.json").read_bytes()
 
     refused = invoke_prepare("widget")
 
     assert refused.returncode == 1
-    assert str(topic_dir / "cycle-01") in refused.stderr
+    assert refused.stdout == ""
+    assert refused.stderr == "Topic 'widget' has already started; cannot prepare it again.\n"
     assert runner.load_topic(topic_dir) == started_topic
-    assert not (topic_dir / "cycle-02").exists()
-
-    replacement = invoke_prepare("widget", "--abandon-incomplete-cycle")
-
-    assert replacement.returncode == 0
-    assert Path(replacement.stdout.strip()) == topic_dir / "cycle-02"
-    assert runner.load_topic(topic_dir) == runner.Topic(
-        topic="widget",
-        current_cycle=2,
-        next_turn="plan",
-        specifications_cycle=2,
-        working_dir=working_dir,
-        planner=planner,
-        implementor=implementor,
-    )
-
-
-@pytest.mark.parametrize("interrupted", ["initial", "replacement"])
-def test_prepare_completes_an_interrupted_preparation(
-    invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
-    root_dir: Path,
-    interrupted: str,
-) -> None:
-    topic_dir = root_dir / ".cycles" / "widget"
-    topic_dir.mkdir(parents=True)
-    abandoned_snapshot: dict[str, bytes] | None = None
-    if interrupted == "initial":
-        recorded_topic = runner.Topic(
-            topic="widget",
-            current_cycle=1,
-            next_turn="plan",
-            specifications_cycle=1,
-        )
-        expected_cycle_dir = topic_dir / "cycle-01"
-    else:
-        abandoned_cycle_dir = topic_dir / "cycle-01"
-        abandoned_cycle_dir.mkdir()
-        (abandoned_cycle_dir / "SPECIFICATIONS.md").write_text("# Earlier brief\n")
-        (abandoned_cycle_dir / "plan-01.jsonl").write_bytes(b"")
-        abandoned_snapshot = snapshot_files(abandoned_cycle_dir)
-        recorded_topic = runner.Topic(
-            topic="widget",
-            current_cycle=2,
-            next_turn="plan",
-            specifications_cycle=2,
-        )
-        expected_cycle_dir = topic_dir / "cycle-02"
-    runner.save_topic(topic_dir, recorded_topic)
-
-    result = invoke_prepare("widget")
-
-    assert result.returncode == 0
-    assert Path(result.stdout.strip()) == expected_cycle_dir
-    assert expected_cycle_dir.is_dir()
-    assert runner.load_topic(topic_dir) == recorded_topic
-    if abandoned_snapshot is not None:
-        assert snapshot_files(topic_dir / "cycle-01") == abandoned_snapshot
-
+    assert (topic_dir / "topic.json").read_bytes() == manifest_before
+    assert not (topic_dir / "task-01").exists()
+    assert not (topic_dir / "task-02").exists()
 
 @pytest.mark.parametrize("obstruction", ["directory", "dangling-link"])
-def test_prepare_refuses_an_unrecorded_next_directory_without_recording(
+def test_prepare_refuses_an_unrecorded_task_directory_without_recording(
     invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
     root_dir: Path,
     obstruction: str,
 ) -> None:
     topic_dir = root_dir / ".cycles" / "widget"
     topic_dir.mkdir(parents=True)
-    working_dir = root_dir / "work tree"
-    working_dir.mkdir(exist_ok=True)
-    accepted_topic = runner.Topic(
-        topic="widget",
-        current_cycle=1,
-        next_turn="accepted",
-        specifications_cycle=1,
-        implementation_attempt=1,
-        working_dir=working_dir,
-        planner=runner.Role("claude", "model-r", session_id="rev-1"),
-        implementor=runner.Role("codex", "model-i", session_id="imp-1"),
-    )
-    runner.save_topic(topic_dir, accepted_topic)
-    next_cycle_dir = topic_dir / "cycle-02"
+    task_01_dir = topic_dir / "task-01"
+    marker_path = None
     if obstruction == "directory":
-        next_cycle_dir.mkdir()
-        marker_path = next_cycle_dir / "marker.txt"
+        task_01_dir.mkdir()
+        marker_path = task_01_dir / "marker.txt"
         marker_path.write_text("keep")
     else:
-        next_cycle_dir.symlink_to(topic_dir / "missing-target")
+        task_01_dir.symlink_to(topic_dir / "missing-target")
 
     refused = invoke_prepare("widget")
 
     assert refused.returncode == 1
-    assert str(next_cycle_dir) in refused.stderr
-    assert runner.load_topic(topic_dir) == accepted_topic
-    if obstruction == "directory":
+    assert refused.stdout == ""
+    assert f"Directory {task_01_dir} already exists; refusing to allocate it." in refused.stderr
+    assert not os.path.lexists(topic_dir / "topic.json")
+    if marker_path is not None:
         assert marker_path.read_text() == "keep"
     else:
-        assert next_cycle_dir.is_symlink()
+        assert task_01_dir.is_symlink()
 
-
-def test_prepare_reports_an_obstructed_recorded_cycle(
+@pytest.mark.parametrize("obstruction", ["file", "directory", "dangling-link"])
+def test_prepare_repeat_unpinned_refuses_a_task_collision(
     invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
     root_dir: Path,
+    obstruction: str,
 ) -> None:
     topic_dir = root_dir / ".cycles" / "widget"
     topic_dir.mkdir(parents=True)
     recorded_topic = runner.Topic(
         topic="widget",
+        current_task=1,
         current_cycle=1,
         next_turn="plan",
-        specifications_cycle=1,
     )
     runner.save_topic(topic_dir, recorded_topic)
-    cycle_path = topic_dir / "cycle-01"
-    cycle_path.write_text("keep")
+    manifest_bytes = (topic_dir / "topic.json").read_bytes()
+    brief_path = topic_dir / "SPECIFICATIONS.md"
+    brief_path.write_text("# Brief\n")
+    task_path = topic_dir / "task-01"
+    marker_path = None
+    if obstruction == "file":
+        task_path.write_text("keep")
+    elif obstruction == "directory":
+        task_path.mkdir()
+        marker_path = task_path / "marker.txt"
+        marker_path.write_text("keep")
+    else:
+        task_path.symlink_to(topic_dir / "missing-target")
 
     result = invoke_prepare("widget")
 
     assert result.returncode == 1
     assert result.stdout == ""
-    stderr_lines = result.stderr.splitlines()
-    assert len(stderr_lines) == 1
-    assert str(cycle_path) in stderr_lines[0]
-    assert runner.load_topic(topic_dir) == recorded_topic
-    assert cycle_path.read_text() == "keep"
+    assert f"Directory {task_path} already exists; refusing to allocate it." in result.stderr
+    assert (topic_dir / "topic.json").read_bytes() == manifest_bytes
+    assert brief_path.read_text() == "# Brief\n"
+    if obstruction == "file":
+        assert task_path.read_text() == "keep"
+    elif obstruction == "directory":
+        assert marker_path is not None and marker_path.read_text() == "keep"
+    else:
+        assert task_path.is_symlink()
+        assert os.path.lexists(task_path)
 
 
-def test_prepare_does_not_reissue_an_unreadable_started_cycle(
+def test_prepare_and_run_reject_a_legacy_manifest_before_mutation(
     invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
     root_dir: Path,
 ) -> None:
-    first = invoke_prepare("widget")
-    assert first.returncode == 0
     topic_dir = root_dir / ".cycles" / "widget"
-    cycle_dir = topic_dir / "cycle-01"
-    attempt_path = cycle_dir / "plan-01.jsonl"
-    attempt_path.write_bytes(b"keep")
+    topic_dir.mkdir(parents=True)
     manifest_path = topic_dir / "topic.json"
+    legacy_manifest = {
+        "topic": "widget",
+        "current_cycle": 1,
+        "next_turn": "plan",
+        "specifications_cycle": 1,
+        "feedback_cycle": None,
+        "implementation_attempt": None,
+        "working_dir": None,
+        "planner": None,
+        "implementor": None,
+    }
+    manifest_path.write_text(json.dumps(legacy_manifest))
     manifest_bytes = manifest_path.read_bytes()
-    original_mode = cycle_dir.stat().st_mode
-    cycle_dir.chmod(0o300)
-    try:
-        if os.access(cycle_dir, os.R_OK):
-            pytest.skip("Cannot make a directory unreadable for this user.")
-        refused = invoke_prepare("widget")
 
-        assert refused.returncode == 1
-        assert refused.stdout == ""
-        stderr_lines = refused.stderr.splitlines()
-        assert len(stderr_lines) == 1
-        assert str(cycle_dir) in stderr_lines[0]
-        assert manifest_path.read_bytes() == manifest_bytes
-        assert attempt_path.read_bytes() == b"keep"
-        assert not (topic_dir / "cycle-02").exists()
-    finally:
-        cycle_dir.chmod(original_mode)
+    result = invoke_prepare("widget")
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "topic.json" in result.stderr
+    assert "specifications_cycle" in result.stderr
+    assert "current_task" in result.stderr
+    assert manifest_path.read_bytes() == manifest_bytes
+    assert not (topic_dir / "task-01").exists()
 
 
-def test_prepare_preserves_an_earlier_brief_when_a_temporary_name_is_occupied(
+def test_prepare_refuses_a_pinned_topic_without_rewriting_its_manifest(
     invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
     root_dir: Path,
 ) -> None:
@@ -657,38 +606,28 @@ def test_prepare_preserves_an_earlier_brief_when_a_temporary_name_is_occupied(
     implementor = runner.Role("codex", "model-i", session_id="imp-1")
     accepted_topic = runner.Topic(
         topic="widget",
+        current_task=1,
         current_cycle=1,
         next_turn="accepted",
-        specifications_cycle=1,
         implementation_attempt=1,
         working_dir=working_dir,
         planner=planner,
         implementor=implementor,
     )
     runner.save_topic(topic_dir, accepted_topic)
-    specifications_path = topic_dir / "cycle-01" / "SPECIFICATIONS.md"
-    specifications_path.parent.mkdir()
+    manifest_before = (topic_dir / "topic.json").read_bytes()
+    cycle_01_dir = topic_dir / "task-01" / "cycle-01"
+    cycle_01_dir.mkdir(parents=True)
+    specifications_path = cycle_01_dir / "marker.txt"
     specifications_path.write_text("keep")
-    occupied_path = topic_dir / "topic.json.tmp"
-    occupied_path.symlink_to(specifications_path)
 
     result = invoke_prepare("widget")
 
-    assert result.returncode == 0
-    assert Path(result.stdout.strip()) == topic_dir / "cycle-02"
+    assert result.returncode == 1
+    assert "already started" in result.stderr
+    assert (topic_dir / "topic.json").read_bytes() == manifest_before
     assert specifications_path.read_text() == "keep"
-    assert occupied_path.is_symlink()
-    manifest_path = topic_dir / "topic.json"
-    assert manifest_path.is_file() and not manifest_path.is_symlink()
-    assert runner.load_topic(topic_dir) == runner.Topic(
-        topic="widget",
-        current_cycle=2,
-        next_turn="plan",
-        specifications_cycle=2,
-        working_dir=working_dir,
-        planner=planner,
-        implementor=implementor,
-    )
+    assert runner.load_topic(topic_dir) == accepted_topic
 
 
 def test_prepare_preserves_a_dangling_manifest(
@@ -710,7 +649,7 @@ def test_prepare_preserves_a_dangling_manifest(
     assert "topic.json" in stderr_lines[0]
     assert manifest_path.is_symlink()
     assert os.readlink(manifest_path) == str(missing_target_path)
-    assert not (topic_dir / "cycle-01").exists()
+    assert not (topic_dir / "task-01").exists()
 
 
 @pytest.mark.parametrize("manifest_contents", [b"{", b"{}", b"null", b"\xff"])
@@ -732,15 +671,16 @@ def test_prepare_reports_invalid_manifest_contents(
     assert len(stderr_lines) == 1
     assert "topic.json" in stderr_lines[0]
     assert manifest_path.read_bytes() == manifest_contents
-    assert not (topic_dir / "cycle-01").exists()
+    assert not (topic_dir / "task-01").exists()
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "extra_arguments"),
+    ("field", "value"),
     [
-        ("current_cycle", None, ()),
-        ("current_cycle", 0, ()),
-        ("next_turn", "revie", ("--abandon-incomplete-cycle",)),
+        ("current_task", None),
+        ("current_cycle", 0),
+        ("current_cycle", True),
+        ("next_turn", "revie"),
     ],
 )
 def test_prepare_reports_invalid_manifest_values(
@@ -748,7 +688,6 @@ def test_prepare_reports_invalid_manifest_values(
     root_dir: Path,
     field: str,
     value: object,
-    extra_arguments: tuple[str, ...],
 ) -> None:
     first = invoke_prepare("widget")
     assert first.returncode == 0
@@ -759,7 +698,7 @@ def test_prepare_reports_invalid_manifest_values(
     manifest_path.write_text(json.dumps(raw_topic))
     manifest_bytes = manifest_path.read_bytes()
 
-    result = invoke_prepare("widget", *extra_arguments)
+    result = invoke_prepare("widget")
 
     assert result.returncode == 1
     assert result.stdout == ""
@@ -768,24 +707,25 @@ def test_prepare_reports_invalid_manifest_values(
     assert "topic.json" in stderr_lines[0]
     assert field in stderr_lines[0]
     assert manifest_path.read_bytes() == manifest_bytes
-    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == ["cycle-01"]
+    assert not (topic_dir / "task-01").exists()
 
 
 @pytest.mark.parametrize(
     ("field", "bad_value"),
     [
         ("topic", "different"),
-        ("specifications_cycle", 1),
-        ("feedback_cycle", 1),
+        ("current_task", 0),
+        ("current_cycle", True),
+        ("previous_task_final_cycle", None),
         ("working_dir", "relative"),
         ("planner", None),
         ("planner.cli", "other"),
         ("planner.model", " "),
         ("planner.session_id", 123),
-        ("implementation_attempt", True),
+        ("implementation_attempt", 1),
     ],
 )
-def test_invalid_new_plan_preserves_history(
+def test_invalid_manifest_preserves_history_on_both_commands(
     monkeypatch: pytest.MonkeyPatch,
     root_dir: Path,
     working_dir: Path,
@@ -793,23 +733,31 @@ def test_invalid_new_plan_preserves_history(
     field: str,
     bad_value: object,
 ) -> None:
-    """Reject any corrupt manifest field before touching files or launching agents."""
+    """Reject any corrupt manifest field before touching files or launching agents.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> main prepare and main run (real: load_topic rejects the manifest first).
+    """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
-    cycle_one_dir = runner.derive_cycle_dir(topic_dir, 1)
-    sentinel_path = cycle_one_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
-    sentinel_path.write_text("earlier plan sentinel\n")
-    cycle_two_dir = runner.derive_cycle_dir(topic_dir, 2)
-    cycle_two_dir.mkdir()
-    (cycle_two_dir / runner.SPECIFICATIONS_FILENAME).write_text("second brief\n")
+    capfd.readouterr()
+    for cycle_number in (1, 2):
+        cycle_dir = runner.derive_cycle_dir(topic_dir, 1, cycle_number)
+        write_cycle_files(cycle_dir, "PLANNER_FEEDBACK.md", "IMPLEMENTOR_FEEDBACK.md")
+    task_two_dir = runner.derive_task_dir(topic_dir, 2)
+    task_two_dir.mkdir()
+    (task_two_dir / runner.IMPLEMENTOR_PROMPT_FILENAME).write_text("earlier plan sentinel\n")
     valid_topic = runner.Topic(
         topic="widget",
-        current_cycle=2,
+        current_task=2,
+        current_cycle=1,
         next_turn="plan",
-        specifications_cycle=2,
+        previous_task_final_cycle=2,
         working_dir=working_dir,
         planner=runner.Role("claude", "model-r", session_id="rev-1"),
-        implementor=runner.Role("claude", "model-i", session_id="imp-1"),
+        implementor=runner.Role("claude", "model-i"),
     )
     runner.save_topic(topic_dir, valid_topic)
     manifest_path = runner.derive_manifest_path(topic_dir)
@@ -826,7 +774,6 @@ def test_invalid_new_plan_preserves_history(
         if path.is_file() and path.name != runner.LOCK_FILENAME
     }
     agents = ExternalAgents(monkeypatch, topic_dir)
-    capfd.readouterr()
 
     for argv in (["run", "--topic", "widget"], ["prepare", "--topic", "widget"]):
         status = runner.main(argv)
@@ -876,77 +823,32 @@ def test_blank_working_dir_is_refused_before_pinning(
     assert runner.load_topic(topic_dir).working_dir is None
 
 
-@pytest.mark.parametrize("verdict", ["accepted", "rejected"])
-def test_prepare_advances_from_both_terminal_states(
-    invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
-    root_dir: Path,
-    verdict: runner.Progress,
-) -> None:
-    topic_dir = root_dir / ".cycles" / "widget"
-    topic_dir.mkdir(parents=True)
-    working_dir = root_dir / "work tree"
-    working_dir.mkdir()
-    planner = runner.Role(cli="claude", model="review-model", session_id="review-session")
-    implementor = runner.Role(cli="codex", model="implement-model", session_id="implement-session")
-    finished_topic = runner.Topic(
-        topic="widget",
-        current_cycle=2,
-        next_turn=verdict,
-        specifications_cycle=2,
-        feedback_cycle=None,
-        implementation_attempt=1,
-        working_dir=working_dir,
-        planner=planner,
-        implementor=implementor,
-    )
-    runner.save_topic(topic_dir, finished_topic)
+def test_derive_dirs_pad_numbers_to_at_least_two_digits(tmp_path: Path) -> None:
+    topic_dir = tmp_path / "widget"
 
-    result = invoke_prepare("widget")
+    assert runner.derive_task_dir(topic_dir, 1).name == "task-01"
+    assert runner.derive_task_dir(topic_dir, 99).name == "task-99"
+    assert runner.derive_task_dir(topic_dir, 100).name == "task-100"
+    assert runner.derive_cycle_dir(topic_dir, 2, 3) == topic_dir / "task-02" / "cycle-03"
+    assert runner.derive_cycle_dir(topic_dir, 100, 100) == topic_dir / "task-100" / "cycle-100"
 
-    assert result.returncode == 0
-    assert Path(result.stdout.strip()) == topic_dir / "cycle-03"
-    assert runner.load_topic(topic_dir) == runner.Topic(
+def test_save_and_load_topic_past_ninety_nine(tmp_path: Path) -> None:
+    topic_dir = tmp_path / "widget"
+    topic_dir.mkdir()
+    topic = runner.Topic(
         topic="widget",
-        current_cycle=3,
+        current_task=100,
+        current_cycle=1,
         next_turn="plan",
-        specifications_cycle=3,
-        working_dir=working_dir,
-        planner=planner,
-        implementor=implementor,
+        previous_task_final_cycle=99,
+        working_dir=tmp_path,
+        planner=runner.Role("claude", "model-r", session_id="rev-1"),
+        implementor=runner.Role("codex", "model-i"),
     )
 
+    runner.save_topic(topic_dir, topic)
 
-def test_prepare_numbers_past_ninety_nine(
-    invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
-    root_dir: Path,
-) -> None:
-    topic_dir = root_dir / ".cycles" / "widget"
-    topic_dir.mkdir(parents=True)
-    working_dir = root_dir / "work tree"
-    working_dir.mkdir(exist_ok=True)
-    runner.save_topic(
-        topic_dir,
-        runner.Topic(
-            topic="widget",
-            current_cycle=99,
-            next_turn="accepted",
-            specifications_cycle=99,
-            implementation_attempt=1,
-            working_dir=working_dir,
-            planner=runner.Role("claude", "model-r", session_id="rev-1"),
-            implementor=runner.Role("codex", "model-i", session_id="imp-1"),
-        ),
-    )
-
-    result = invoke_prepare("widget")
-
-    assert result.returncode == 0
-    assert Path(result.stdout.strip()) == topic_dir / "cycle-100"
-    assert (topic_dir / "cycle-100").is_dir()
-    reloaded_topic = runner.load_topic(topic_dir)
-    assert reloaded_topic is not None
-    assert reloaded_topic.current_cycle == 100
-    assert reloaded_topic.specifications_cycle == 100
+    assert runner.load_topic(topic_dir) == topic
 
 
 def test_prepare_honours_a_held_topic_lock(
@@ -974,10 +876,9 @@ def test_save_and_load_topic_round_trip_every_field(tmp_path: Path) -> None:
     working_dir = tmp_path / "work tree"
     topic = runner.Topic(
         topic="widget",
+        current_task=1,
         current_cycle=4,
         next_turn="review",
-        specifications_cycle=3,
-        feedback_cycle=3,
         implementation_attempt=7,
         working_dir=working_dir,
         planner=runner.Role(cli="claude", model="review-model", session_id="review-session"),
@@ -988,6 +889,20 @@ def test_save_and_load_topic_round_trip_every_field(tmp_path: Path) -> None:
 
     assert runner.load_topic(topic_dir) == topic
     raw_topic = json.loads((topic_dir / "topic.json").read_text())
+    assert set(raw_topic) == {
+        "topic",
+        "current_task",
+        "current_cycle",
+        "next_turn",
+        "previous_task_final_cycle",
+        "implementation_attempt",
+        "blocker_attempt",
+        "working_dir",
+        "planner",
+        "implementor",
+    }
+    assert raw_topic["previous_task_final_cycle"] is None
+    assert raw_topic["blocker_attempt"] is None
     assert raw_topic["working_dir"] == str(working_dir)
     assert raw_topic["planner"] == {
         "cli": "claude",
@@ -1856,12 +1771,12 @@ def test_prepare_survives_disconnected_stdout_and_stderr(root_dir: Path) -> None
 
     topic_dir = root_dir / ".cycles" / "widget"
     assert returncode == 0
-    assert (topic_dir / "cycle-01").is_dir()
+    assert not (topic_dir / "task-01").exists()
     assert runner.load_topic(topic_dir) == runner.Topic(
         topic="widget",
+        current_task=1,
         current_cycle=1,
         next_turn="plan",
-        specifications_cycle=1,
     )
 
 
@@ -1872,6 +1787,8 @@ SESSION_IDS: dict[runner.CliName, str] = {
     "codex": "codex-thread-1",
 }
 PROMPT = "Implement the widget fix, then report the verification results."
+
+
 
 
 def arrange_native_session(
@@ -2183,9 +2100,9 @@ def arrange_session_topic(
     other_implementor = runner.Role(cli="claude", model="model-i")
     topic = runner.Topic(
         topic="widget",
+        current_task=1,
         current_cycle=1,
         next_turn="plan" if role_name == "planner" else "implement",
-        specifications_cycle=1,
         working_dir=working_dir,
         planner=role if role_name == "planner" else other_planner,
         implementor=role if role_name == "implementor" else other_implementor,
@@ -2195,8 +2112,10 @@ def arrange_session_topic(
 
 
 def allocate_session_attempt(topic_dir: Path, turn: runner.TurnName = "implement") -> runner.Attempt:
-    cycle_dir = topic_dir / "cycle-01"
-    cycle_dir.mkdir(exist_ok=True)
+    cycle_dir = topic_dir / "task-01" / "cycle-01"
+    if turn == "plan":
+        cycle_dir = topic_dir / "task-01"
+    cycle_dir.mkdir(parents=True, exist_ok=True)
     return runner.allocate_attempt(cycle_dir, turn)
 
 
@@ -2582,9 +2501,9 @@ def test_roles_keep_separate_sessions_across_reload(
     agents = ExternalAgents(monkeypatch, topic_dir)
     topic = runner.Topic(
         topic="widget",
+        current_task=1,
         current_cycle=1,
         next_turn="plan",
-        specifications_cycle=1,
         working_dir=working_dir,
         planner=runner.Role(cli="claude", model="review-model"),
         implementor=runner.Role(cli="codex", model="implement-model"),
@@ -2599,6 +2518,7 @@ def test_roles_keep_separate_sessions_across_reload(
             session.invocation,
             role_name="planner",
         )
+    runner.save_topic(topic_dir, replace(runner.load_topic(topic_dir), next_turn="implement"))
     with active_session() as session:
         run_role_session(topic_dir, allocate_session_attempt(topic_dir), session.invocation)
 
@@ -2805,9 +2725,9 @@ def test_pi_success_without_file_stays_pending(
     """A successful Pi stream without its session file cannot confirm the turn."""
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
-    plan_writes = ((cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME, "Implement the widget.\n"),)
+    plan_writes = ((cycle_dir.parent / runner.IMPLEMENTOR_PROMPT_FILENAME, "Implement the widget.\n"),)
     agents.queue(AgentOutcome(creates_pi_session=False, writes=plan_writes))
 
     first_status = runner.main(build_run_arguments(working_dir, planner_cli="pi"))
@@ -2850,9 +2770,9 @@ def test_invalid_native_evidence_cannot_advance(
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
-    plan_writes = ((cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME, "Implement the widget.\n"),)
+    plan_writes = ((cycle_dir.parent / runner.IMPLEMENTOR_PROMPT_FILENAME, "Implement the widget.\n"),)
 
     def build_records(command: list[str]) -> bytes:
         eid = (
@@ -2907,14 +2827,39 @@ def arrange_turn_topic(
     next_turn: runner.Progress,
     **fields: object,
 ) -> runner.Topic:
-    planner_id = None if next_turn == "plan" else "rev-session"
-    needs_implementor = next_turn in ("review", "accepted", "rejected") or fields.get("feedback_cycle") is not None
+    current_task = int(fields.get("current_task", 1))  # type: ignore[arg-type]
+    is_initial_plan = (
+        next_turn == "plan"
+        and current_task == 1
+        and fields.get("blocker_attempt") is None
+    )
+    planner_id = None if is_initial_plan else "rev-session"
+    needs_implementor = (
+        next_turn in ("review", "accepted", "rejected", "complete")
+        or (next_turn == "blocked" and fields.get("implementation_attempt") is not None)
+        or (next_turn == "implement" and int(fields.get("current_cycle", 1)) > 1)  # type: ignore[arg-type]
+    )
     implementor_id = "imp-session" if needs_implementor else None
     topic = runner.Topic(
         topic="widget",
-        current_cycle=1,
+        current_task=current_task,
+        current_cycle=int(fields.get("current_cycle", 1)),  # type: ignore[arg-type]
         next_turn=next_turn,
-        specifications_cycle=1,
+        previous_task_final_cycle=(
+            int(fields["previous_task_final_cycle"])  # type: ignore[arg-type]
+            if fields.get("previous_task_final_cycle") is not None
+            else (1 if current_task > 1 else None)
+        ),
+        implementation_attempt=(
+            int(fields["implementation_attempt"])  # type: ignore[arg-type]
+            if fields.get("implementation_attempt") is not None
+            else None
+        ),
+        blocker_attempt=(
+            int(fields["blocker_attempt"])  # type: ignore[arg-type]
+            if fields.get("blocker_attempt") is not None
+            else None
+        ),
         working_dir=working_dir,
         planner=runner.Role("claude", "model-r", session_id=planner_id),
         implementor=runner.Role("claude", "model-i", session_id=implementor_id),
@@ -2960,15 +2905,11 @@ def test_invalid_implementation_transcript_fails(
     -> check_turn_inputs (real) -> validate_jsonl (real: reject the transcript).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md")
-    arrange_turn_topic(
-        topic_dir,
-        working_dir,
-        "review",
-        specifications_cycle=1,
-        implementation_attempt=1,
-    )
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    write_cycle_files(topic_dir, "SPECIFICATIONS.md", "PLAN.md")
+    write_cycle_files(cycle_dir.parent, "IMPLEMENTOR_PROMPT.md")
+    write_cycle_files(cycle_dir, "IMPLEMENTOR_FEEDBACK.md")
+    arrange_turn_topic(topic_dir, working_dir, "review", implementation_attempt=1)
     attempt = runner.Attempt(cycle_dir, "implement", 1)
     if transcript is not None:
         attempt.transcript_path.write_bytes(transcript)
@@ -2984,23 +2925,37 @@ def test_invalid_implementation_transcript_fails(
     assert runner.derive_manifest_path(topic_dir).read_bytes() == manifest_before
 
 
+
+
 IMPLEMENT_TRANSCRIPT = b'{"type": "arranged"}\n[1, 2]\n"text"\nnull\n'
 
 
 def arrange_review_cycle(topic_dir: Path, working_dir: Path) -> Path:
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    write_cycle_files(topic_dir, "SPECIFICATIONS.md", "PLAN.md")
+    write_cycle_files(task_dir, "IMPLEMENTOR_PROMPT.md")
+    write_cycle_files(cycle_dir, "IMPLEMENTOR_FEEDBACK.md")
     (cycle_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
     (cycle_dir / "implement-01.stderr.txt").write_bytes(b"")
     arrange_turn_topic(topic_dir, working_dir, "review", implementation_attempt=1)
     return cycle_dir
 
 
-def build_expected_evidence(cycle_dir: Path, number: int, *, confirmed: bool, stderr: bool) -> dict[str, object]:
+def build_expected_evidence(
+    cycle_dir: Path,
+    number: int,
+    *,
+    confirmed: bool,
+    stderr: bool,
+    transcript: bool = True,
+) -> dict[str, object]:
     return {
         "number": number,
         "outcome": "confirmed" if confirmed else "unconfirmed",
-        "transcript_path": str(cycle_dir / f"implement-{number:02d}.jsonl"),
+        "transcript_path": (
+            str(cycle_dir / f"implement-{number:02d}.jsonl") if transcript else None
+        ),
         "stderr_path": (str(cycle_dir / f"implement-{number:02d}.stderr.txt") if stderr else None),
     }
 
@@ -3014,6 +2969,7 @@ def build_expected_evidence(cycle_dir: Path, number: int, *, confirmed: bool, st
         "NaN",
         '{"verdict":"maybe"}',
         '{"verdict":true}',
+        '{"verdict":"ready"}',
         '{"verdict":"reject","extra":1}',
         '{"verdict":"accept","verdict":"reject"}',
     ],
@@ -3024,20 +2980,19 @@ def test_invalid_verdict_fails_naming_its_path(
     working_dir: Path,
     verdict_text: str | None,
 ) -> None:
-    """Refuse anything but the one exact accept or reject verdict record.
+    """Refuse anything but exactly one allowed verdict record for the stage.
 
     Relevant call order:
     test
     -> ExternalAgents (substituted for spawn_process: replay the arranged feedback and
        verdict through the real cat)
     -> execute_turn (real: behaviour under test)
-    -> run_session (real) -> validate_turn_outputs (real) -> read_verdict (real: reject
-       the verdict while the feedback itself is accepted).
+    -> run_session (real) -> read_verdict (real: reject the verdict).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_dir = arrange_review_cycle(topic_dir, working_dir)
     verdict_path = cycle_dir / "verdict.json"
-    writes = [(cycle_dir / "FEEDBACK.md", "Fix X.\n")]
+    writes = [(cycle_dir / "PLANNER_FEEDBACK.md", "Fix X.\n")]
     if verdict_text is not None:
         writes.append((verdict_path, verdict_text))
     agents.queue(AgentOutcome(writes=tuple(writes)))
@@ -3047,6 +3002,8 @@ def test_invalid_verdict_fails_naming_its_path(
             runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
     assert str(verdict_path) in str(raised.value)
+
+
 
 
 @pytest.mark.parametrize("verdict", ["accept", "reject"])
@@ -3063,35 +3020,36 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
     -> ExternalAgents (substituted for spawn_process: replay the arranged verdict and
        feedback through the real cat)
     -> execute_turn (real: behaviour under test)
-    -> check_turn_inputs (real) -> remove_stale_outputs (real) -> allocate_attempt (real)
-    -> write_handoff (real: handoff under test) -> run_session (real)
-    -> validate_turn_outputs (real).
+    -> check_turn_inputs (real) -> allocate_attempt (real)
+    -> write handoff (real: handoff under test) -> run_session (real).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
-    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_01_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
-    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 2)
-    write_cycle_files(cycle_02_dir, "FEEDBACK.md", "verdict.json")
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 1, 2)
+    write_cycle_files(topic_dir, "SPECIFICATIONS.md", "PLAN.md")
+    write_cycle_files(task_dir, "IMPLEMENTOR_PROMPT.md")
+    write_cycle_files(cycle_01_dir, "PLANNER_FEEDBACK.md", "IMPLEMENTOR_FEEDBACK.md")
+    write_cycle_files(cycle_02_dir, "IMPLEMENTOR_FEEDBACK.md")
     (cycle_02_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
     (cycle_02_dir / "implement-01.stderr.txt").write_text("warn\n")
-    (cycle_02_dir / "implement-02.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
     (cycle_02_dir / "implement-03.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
-    (cycle_02_dir / "implement-03.stderr.txt").write_text("warn\n")
-    decoy_dir = runner.derive_cycle_dir(topic_dir, 3)
-    write_cycle_files(decoy_dir, "SPECIFICATIONS.md", "FEEDBACK.md")
+    (cycle_02_dir / "implement-04.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+    (cycle_02_dir / "implement-04.stderr.txt").write_text("warn\n")
+    decoy_dir = runner.derive_cycle_dir(topic_dir, 1, 3)
+    write_cycle_files(decoy_dir, "PLANNER_FEEDBACK.md")
+    (decoy_dir / "SPECIFICATIONS.md").write_text("decoy brief\n")
     arrange_turn_topic(
         topic_dir,
         working_dir,
         "review",
         current_cycle=2,
-        specifications_cycle=1,
-        feedback_cycle=1,
-        implementation_attempt=3,
+        implementation_attempt=4,
     )
     agents.queue(
         AgentOutcome(
             writes=(
-                (cycle_02_dir / "FEEDBACK.md", "Fix X.\n"),
+                (cycle_02_dir / "PLANNER_FEEDBACK.md", "Fix X.\n"),
                 (cycle_02_dir / "verdict.json", f'{{"verdict": "{verdict}"}}'),
             )
         )
@@ -3100,94 +3058,128 @@ def test_review_handoff_sent_names_exact_inputs_and_attempt_evidence(
     with active_session() as session:
         result = runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
+    prompt = agents.requests[-1].command[-1]
     assert agents.requests[-1].handoff == {
         "turn": "review",
+        "task": 1,
         "cycle": 2,
         "working_dir": str(working_dir),
         "read_paths": {
-            "specifications_path": str(cycle_01_dir / "SPECIFICATIONS.md"),
-            "previous_feedback_path": str(cycle_01_dir / "FEEDBACK.md"),
+            "specifications_path": str(topic_dir / "SPECIFICATIONS.md"),
+            "plan_path": str(topic_dir / "PLAN.md"),
+            "implementor_prompt_path": str(task_dir / "IMPLEMENTOR_PROMPT.md"),
+            "rejection_01_path": str(cycle_01_dir / "PLANNER_FEEDBACK.md"),
+            "implementor_feedback_path": str(cycle_02_dir / "IMPLEMENTOR_FEEDBACK.md"),
         },
         "implementation_attempts": [
             build_expected_evidence(cycle_02_dir, 1, confirmed=False, stderr=True),
-            build_expected_evidence(cycle_02_dir, 2, confirmed=False, stderr=False),
-            build_expected_evidence(cycle_02_dir, 3, confirmed=True, stderr=True),
+            build_expected_evidence(cycle_02_dir, 2, confirmed=False, stderr=False, transcript=False),
+            build_expected_evidence(cycle_02_dir, 3, confirmed=False, stderr=False),
+            build_expected_evidence(cycle_02_dir, 4, confirmed=True, stderr=True),
         ],
+        "earlier_cycle_dirs": [str(cycle_01_dir)],
         "write_paths": {
-            "feedback_path": str(cycle_02_dir / "FEEDBACK.md"),
+            "planner_feedback_path": str(cycle_02_dir / "PLANNER_FEEDBACK.md"),
             "verdict_path": str(cycle_02_dir / "verdict.json"),
         },
     }
-    assert f"Also read {cycle_01_dir / 'FEEDBACK.md'} and verify every issue in it independently." in agents.requests[-1].command[-1]
+    assert list(agents.requests[-1].handoff["read_paths"]) == [
+        "specifications_path",
+        "plan_path",
+        "implementor_prompt_path",
+        "rejection_01_path",
+        "implementor_feedback_path",
+    ]
+    assert prompt.startswith(f"Task 01, cycle 02, turn review. Working directory: {working_dir}")
+    assert f"specifications_path: {topic_dir / 'SPECIFICATIONS.md'}" in prompt
+    assert "Implementation attempts:" in prompt
+    assert "- attempt 01 (unconfirmed):" in prompt
+    assert "- attempt 02 (unconfirmed): transcript=None, stderr=None" in prompt
+    assert "- attempt 03 (unconfirmed):" in prompt
+    assert "- attempt 04 (confirmed):" in prompt
+    assert ".handoff.json" not in prompt
+    assert f"Earlier cycles for targeted investigation:\n{cycle_01_dir}" in prompt
+    assert str(result.attempt.handoff_path) not in prompt
     assert result.verdict == verdict
     assert result.attempt.number == 1
-    assert str(cycle_01_dir / "SPECIFICATIONS.md") in agents.requests[-1].command[-1]
-    assert str(cycle_02_dir / "FEEDBACK.md") in agents.requests[-1].command[-1]
-    assert str(cycle_02_dir / "verdict.json") in agents.requests[-1].command[-1]
+    assert (cycle_02_dir / "PLANNER_FEEDBACK.md").read_text() == "Fix X.\n"
     assert len(agents.requests) == 1
-    assert (cycle_02_dir / "FEEDBACK.md").read_text() == "Fix X.\n"
 
 
-def test_implement_handoff_names_the_applicable_brief_after_a_newer_brief(
+
+
+def test_implement_handoff_names_assignment_and_every_rejection(
     monkeypatch: pytest.MonkeyPatch,
     topic_dir: Path,
     working_dir: Path,
 ) -> None:
-    """Follow the newest brief rather than an earlier one or a directory listing.
+    """Give the implementor the assignment and all rejections, never the brief.
 
     Relevant call order:
     test
     -> ExternalAgents (substituted for spawn_process: replay a successful implement
        turn through the real cat)
     -> execute_turn (real: behaviour under test)
-    -> check_turn_inputs (real) -> write_handoff (real: handoff under test)
-    -> run_session (real) -> validate_turn_outputs (real).
+    -> check_turn_inputs (real) -> write handoff (real: handoff under test)
+    -> run_session (real).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
-    for cycle_number in (1, 3):
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    write_cycle_files(topic_dir, "SPECIFICATIONS.md", "PLAN.md")
+    write_cycle_files(task_dir, "IMPLEMENTOR_PROMPT.md")
+    for cycle_number in (1, 2):
         write_cycle_files(
-            runner.derive_cycle_dir(topic_dir, cycle_number),
-            "SPECIFICATIONS.md",
-            "IMPLEMENTOR_PROMPT.md",
+            runner.derive_cycle_dir(topic_dir, 1, cycle_number),
+            "PLANNER_FEEDBACK.md",
         )
-    arrange_turn_topic(topic_dir, working_dir, "implement", current_cycle=3, specifications_cycle=3)
-    agents.queue(AgentOutcome())
+    arrange_turn_topic(topic_dir, working_dir, "implement", current_cycle=3)
+    cycle_03_dir = runner.derive_cycle_dir(topic_dir, 1, 3)
+    agents.queue(
+        AgentOutcome(
+            writes=((cycle_03_dir / "IMPLEMENTOR_FEEDBACK.md", "Fixed.\n"),)
+        )
+    )
 
     with active_session() as session:
         result = runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
-    cycle_03_dir = runner.derive_cycle_dir(topic_dir, 3)
+    prompt = agents.requests[-1].command[-1]
     handoff = agents.requests[-1].handoff
     assert handoff["read_paths"] == {
-        "implementor_prompt_path": str(cycle_03_dir / "IMPLEMENTOR_PROMPT.md"),
+        "implementor_prompt_path": str(task_dir / "IMPLEMENTOR_PROMPT.md"),
+        "rejection_01_path": str(runner.derive_cycle_dir(topic_dir, 1, 1) / "PLANNER_FEEDBACK.md"),
+        "rejection_02_path": str(runner.derive_cycle_dir(topic_dir, 1, 2) / "PLANNER_FEEDBACK.md"),
     }
-    assert handoff["write_paths"] == {}
+    assert list(handoff["read_paths"]) == [
+        "implementor_prompt_path",
+        "rejection_01_path",
+        "rejection_02_path",
+    ]
+    assert handoff["write_paths"] == {
+        "implementor_feedback_path": str(cycle_03_dir / "IMPLEMENTOR_FEEDBACK.md")
+    }
     assert "implementation_attempts" not in handoff
-    assert f"Read {cycle_03_dir / 'IMPLEMENTOR_PROMPT.md'}." in agents.requests[-1].command[-1]
-    assert str(result.attempt.handoff_path) not in agents.requests[-1].command[-1]
+    assert "earlier_cycle_dirs" not in handoff
+    assert "SPECIFICATIONS.md" not in prompt
+    assert str(topic_dir / "SPECIFICATIONS.md") not in prompt
+    assert "Read implementor_prompt_path and all listed rejection reports in increasing cycle order." in prompt
+    assert str(result.attempt.handoff_path) not in prompt
     assert json.loads(result.attempt.handoff_path.read_text()) == handoff
+
+
 
 
 @pytest.mark.parametrize("input_state", ["missing", "blank"])
 @pytest.mark.parametrize(
-    "next_turn, omitted_filename, feedback_cycle",
-    [
-        ("plan", "SPECIFICATIONS.md", None),
-        ("implement", "IMPLEMENTOR_PROMPT.md", None),
-        ("review", "SPECIFICATIONS.md", None),
-        ("implement", "FEEDBACK.md", 1),
-        ("review", "SPECIFICATIONS.md", 1),
-        ("review", "FEEDBACK.md", 1),
-    ],
+    "case",
+    ["plan brief", "implement prompt", "implement rejection", "review plan", "review report"],
 )
 def test_missing_or_blank_turn_input_fails_before_spawning(
     monkeypatch: pytest.MonkeyPatch,
     topic_dir: Path,
     working_dir: Path,
     input_state: str,
-    next_turn: runner.Progress,
-    omitted_filename: str,
-    feedback_cycle: int | None,
+    case: str,
 ) -> None:
     """Refuse a turn whose resolved input is unusable before anything is launched.
 
@@ -3198,31 +3190,41 @@ def test_missing_or_blank_turn_input_fails_before_spawning(
     -> check_turn_inputs (real) -> require_non_blank_file (real: reject the input).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
-    current_cycle = 2 if feedback_cycle is not None else 1
-    cycle_dir = runner.derive_cycle_dir(topic_dir, current_cycle)
-    specifications_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(specifications_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
-    cycle_dir.mkdir(parents=True, exist_ok=True)
-    implementation_attempt = None
-    if next_turn == "review":
-        implementation_attempt = 1
-        confirmed = runner.Attempt(cycle_dir, "implement", 1)
-        confirmed.transcript_path.write_text('{"ok": true}\n')
-        confirmed.stderr_path.write_text("stderr\n")
-    omitted_path = specifications_dir / omitted_filename
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 1, 2)
+    write_cycle_files(topic_dir, "SPECIFICATIONS.md", "PLAN.md")
+    write_cycle_files(task_dir, "IMPLEMENTOR_PROMPT.md")
+    write_cycle_files(cycle_01_dir, "PLANNER_FEEDBACK.md", "IMPLEMENTOR_FEEDBACK.md")
+    (cycle_01_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+    (cycle_01_dir / "implement-01.stderr.txt").write_bytes(b"")
+    match case:
+        case "plan brief":
+            omitted_path = topic_dir / "SPECIFICATIONS.md"
+            arrange_turn_topic(topic_dir, working_dir, "plan")
+            owner_dir, turn = task_dir, "plan"
+        case "implement prompt":
+            omitted_path = task_dir / "IMPLEMENTOR_PROMPT.md"
+            arrange_turn_topic(topic_dir, working_dir, "implement")
+            owner_dir, turn = cycle_01_dir, "implement"
+        case "implement rejection":
+            omitted_path = cycle_01_dir / "PLANNER_FEEDBACK.md"
+            arrange_turn_topic(topic_dir, working_dir, "implement", current_cycle=2)
+            owner_dir, turn = cycle_02_dir, "implement"
+        case "review plan":
+            omitted_path = topic_dir / "PLAN.md"
+            arrange_turn_topic(topic_dir, working_dir, "review", implementation_attempt=1)
+            owner_dir, turn = cycle_01_dir, "review"
+        case "review report":
+            omitted_path = cycle_01_dir / "IMPLEMENTOR_FEEDBACK.md"
+            arrange_turn_topic(topic_dir, working_dir, "review", implementation_attempt=1)
+            owner_dir, turn = cycle_01_dir, "review"
     if input_state == "blank":
         omitted_path.write_text("  \n")
     else:
         omitted_path.unlink()
-    arrange_turn_topic(
-        topic_dir,
-        working_dir,
-        next_turn,
-        current_cycle=current_cycle,
-        feedback_cycle=feedback_cycle,
-        implementation_attempt=implementation_attempt,
-    )
     manifest_before = runner.derive_manifest_path(topic_dir).read_bytes()
+    owner_before = snapshot_files(owner_dir) if owner_dir.exists() else {}
 
     with active_session() as session:
         with pytest.raises(runner.RunnerError) as raised:
@@ -3230,15 +3232,18 @@ def test_missing_or_blank_turn_input_fails_before_spawning(
 
     assert str(omitted_path) in str(raised.value)
     assert agents.requests == []
-    assert not list(cycle_dir.glob(f"{next_turn}-01.*"))
+    assert snapshot_files(owner_dir) == owner_before
     assert runner.derive_manifest_path(topic_dir).read_bytes() == manifest_before
+
+
 
 
 @pytest.mark.parametrize(
     "next_turn, stale_filenames",
     [
-        ("plan", ("IMPLEMENTOR_PROMPT.md",)),
-        ("review", ("FEEDBACK.md", "verdict.json")),
+        ("plan", ("verdict.json", "IMPLEMENTOR_PROMPT.md", "PROPOSED_PLAN.md")),
+        ("implement", ("IMPLEMENTOR_FEEDBACK.md",)),
+        ("review", ("PLANNER_FEEDBACK.md", "verdict.json")),
     ],
 )
 def test_stale_outputs_alone_cannot_pass_a_retry(
@@ -3255,18 +3260,24 @@ def test_stale_outputs_alone_cannot_pass_a_retry(
     -> ExternalAgents (substituted for spawn_process: replay an agent that writes
        nothing through the real cat)
     -> execute_turn (real: behaviour under test)
-    -> check_turn_inputs (real) -> remove_stale_outputs (real) -> allocate_attempt (real)
-    -> run_session (real) -> validate_turn_outputs (real: report the missing output).
+    -> check_turn_inputs (real) -> allocate_attempt (real)
+    -> run_session (real) -> output validation (real: report the missing output).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md", "FEEDBACK.md")
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    write_cycle_files(topic_dir, "SPECIFICATIONS.md", "PLAN.md")
+    write_cycle_files(task_dir, "IMPLEMENTOR_PROMPT.md")
+    write_cycle_files(cycle_dir, "IMPLEMENTOR_FEEDBACK.md")
     if next_turn == "review":
         (cycle_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
         (cycle_dir / "implement-01.stderr.txt").write_bytes(b"")
+    owner_dir = task_dir if next_turn == "plan" else cycle_dir
     for stale_filename in stale_filenames:
-        (cycle_dir / stale_filename).write_text('{"stale": true}\n')
-    (cycle_dir / f"{next_turn}-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+        stale_path = owner_dir / stale_filename
+        stale_path.parent.mkdir(parents=True, exist_ok=True)
+        stale_path.write_text('{"stale": true}\n')
+    (owner_dir / f"{next_turn}-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
     arrange_turn_topic(
         topic_dir,
         working_dir,
@@ -3279,16 +3290,18 @@ def test_stale_outputs_alone_cannot_pass_a_retry(
         with pytest.raises(runner.RunnerError) as raised:
             runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
-    assert (cycle_dir / f"{next_turn}-02.handoff.json").exists()
-    reported_paths = [path for path in stale_filenames if str(cycle_dir / path) in str(raised.value)]
+    assert (owner_dir / f"{next_turn}-02.handoff.json").exists()
+    reported_paths = [path for path in stale_filenames if str(owner_dir / path) in str(raised.value)]
     assert reported_paths == [stale_filenames[0]]
     for stale_filename in stale_filenames:
-        assert not (cycle_dir / stale_filename).exists()
+        assert not (owner_dir / stale_filename).exists()
     assert len(agents.requests) == 1
 
 
-@pytest.mark.parametrize("verdict", ["accept", "reject"])
-def test_feedback_is_required_for_both_verdicts(
+
+
+@pytest.mark.parametrize("verdict", ["accept", "reject", "complete", "blocked"])
+def test_feedback_is_required_for_every_verdict(
     monkeypatch: pytest.MonkeyPatch,
     topic_dir: Path,
     working_dir: Path,
@@ -3301,8 +3314,7 @@ def test_feedback_is_required_for_both_verdicts(
     -> ExternalAgents (substituted for spawn_process: replay the arranged verdict
        through the real cat)
     -> execute_turn (real: behaviour under test)
-    -> run_session (real) -> validate_turn_outputs (real) -> require_non_blank_file
-       (real: reject the missing feedback before the verdict is read).
+    -> run_session (real) -> require_non_blank_file (real: reject missing feedback).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_dir = arrange_review_cycle(topic_dir, working_dir)
@@ -3312,7 +3324,9 @@ def test_feedback_is_required_for_both_verdicts(
         with pytest.raises(runner.RunnerError) as raised:
             runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
-    assert str(cycle_dir / "FEEDBACK.md") in str(raised.value)
+    assert str(cycle_dir / "PLANNER_FEEDBACK.md") in str(raised.value)
+
+
 
 
 @pytest.mark.parametrize("content", [b"", b" \t\n", "\u00a0\u2003".encode("utf-8"), b"\xff"])
@@ -3325,7 +3339,7 @@ def test_unreadable_feedback_cannot_accept(
     """Reject blank, Unicode-whitespace or invalid-UTF-8 feedback before accepting."""
     agents = ExternalAgents(monkeypatch, topic_dir)
     cycle_dir = arrange_review_cycle(topic_dir, working_dir)
-    feedback_path = cycle_dir / runner.FEEDBACK_FILENAME
+    feedback_path = cycle_dir / runner.PLANNER_FEEDBACK_FILENAME
     agents.queue(
         AgentOutcome(
             writes=(
@@ -3408,8 +3422,8 @@ def test_native_failure_fails_even_when_outputs_are_valid(
     -> confirm_native_success (real: fail before the valid transcript is validated).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_dir, "SPECIFICATIONS.md", "IMPLEMENTOR_PROMPT.md")
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    write_cycle_files(cycle_dir.parent, "IMPLEMENTOR_PROMPT.md")
     arrange_turn_topic(topic_dir, working_dir, "implement")
     agents.queue(AgentOutcome(completion="failed", exit_status=0))
 
@@ -3421,45 +3435,73 @@ def test_native_failure_fails_even_when_outputs_are_valid(
     runner.validate_jsonl(cycle_dir / "implement-01.jsonl")
 
 
-def test_plan_handoff_asks_only_for_the_implementor_prompt(
+
+
+def test_plan_handoff_names_root_brief_and_task_outputs(
     monkeypatch: pytest.MonkeyPatch,
     topic_dir: Path,
     working_dir: Path,
 ) -> None:
-    """Send the planner a plan handoff that reads the brief and writes one prompt.
+    """Send the planner a plan handoff with the root brief and the task outputs.
 
     Relevant call order:
     test
-    -> ExternalAgents (substituted for spawn_process: replay the arranged implementor
-       prompt through the real cat)
+    -> ExternalAgents (substituted for spawn_process: replay the arranged proposal,
+       implementor prompt and ready verdict through the real cat)
     -> execute_turn (real: behaviour under test)
-    -> check_turn_inputs (real) -> write_handoff (real: handoff under test)
-    -> run_session (real) -> validate_turn_outputs (real).
+    -> check_turn_inputs (real) -> write handoff (real: handoff under test)
+    -> run_session (real) -> validate plan candidate (real).
     """
     agents = ExternalAgents(monkeypatch, topic_dir)
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    write_cycle_files(cycle_dir, "SPECIFICATIONS.md")
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    write_cycle_files(topic_dir, "SPECIFICATIONS.md")
     arrange_turn_topic(topic_dir, working_dir, "plan")
-    agents.queue(AgentOutcome(writes=((cycle_dir / "IMPLEMENTOR_PROMPT.md", "Implement the fix.\n"),)))
+    agents.queue(
+        AgentOutcome(
+            writes=(
+                (task_dir / "PROPOSED_PLAN.md", "# Plan\n"),
+                (task_dir / "IMPLEMENTOR_PROMPT.md", "Implement the fix.\n"),
+                (task_dir / "verdict.json", '{"verdict": "ready"}'),
+            )
+        )
+    )
 
     with active_session() as session:
         result = runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
 
+    prompt = agents.requests[-1].command[-1]
     handoff = agents.requests[-1].handoff
-    assert handoff["read_paths"] == {"specifications_path": str(cycle_dir / "SPECIFICATIONS.md")}
-    assert handoff["write_paths"] == {"implementor_prompt_path": str(cycle_dir / "IMPLEMENTOR_PROMPT.md")}
+    assert handoff["read_paths"] == {"specifications_path": str(topic_dir / "SPECIFICATIONS.md")}
+    assert handoff["write_paths"] == {
+        "proposed_plan_path": str(task_dir / "PROPOSED_PLAN.md"),
+        "implementor_prompt_path": str(task_dir / "IMPLEMENTOR_PROMPT.md"),
+        "planner_feedback_path": str(task_dir / "PLANNER_FEEDBACK.md"),
+        "verdict_path": str(task_dir / "verdict.json"),
+    }
+    assert list(handoff["write_paths"]) == [
+        "proposed_plan_path",
+        "implementor_prompt_path",
+        "planner_feedback_path",
+        "verdict_path",
+    ]
     assert "implementation_attempts" not in handoff
-    assert result.verdict is None
-    assert (cycle_dir / "IMPLEMENTOR_PROMPT.md").read_text() == "Implement the fix.\n"
+    assert prompt.startswith(f"Task 01, cycle 01, turn plan. Working directory: {working_dir}")
+    assert "Permitted outputs:" in prompt
+    assert result.verdict == "ready"
+    assert (task_dir / "IMPLEMENTOR_PROMPT.md").read_text() == "Implement the fix.\n"
     assert len(agents.requests) == 1
+
+
 
 
 def create_prepared_topic(root_dir: Path) -> Path:
     assert runner.main(["prepare", "--topic", "widget"]) == 0
     topic_dir = runner.derive_topic_dir(root_dir, "widget")
-    specifications_path = runner.derive_cycle_dir(topic_dir, 1) / runner.SPECIFICATIONS_FILENAME
+    specifications_path = topic_dir / runner.SPECIFICATIONS_FILENAME
     specifications_path.write_text("# Review the widget\nImplement it carefully.\n")
     return topic_dir
+
+
 
 
 def build_run_arguments(
@@ -3472,6 +3514,7 @@ def build_run_arguments(
     planner_bypass: bool = False,
     implementor_bypass: bool = False,
     max_cycles: int | str | None = None,
+    resume_blocked: bool = False,
 ) -> list[str]:
     arguments = ["run", "--topic", "widget"]
     if max_cycles is not None:
@@ -3492,44 +3535,94 @@ def build_run_arguments(
         arguments.append("--planner-bypass-permissions")
     if implementor_bypass:
         arguments.append("--implementor-bypass-permissions")
+    if resume_blocked:
+        arguments.append("--resume-blocked")
     return arguments
 
 
-def queue_successful_continuation(agents: ExternalAgents, cycle_dir: Path, verdict: str = "accept") -> None:
+
+
+def queue_plan(
+    agents: ExternalAgents,
+    task_dir: Path,
+    *,
+    verdict: str = "ready",
+    proposal: str | None = "# Plan\n",
+    assignment: str | None = "Implement the widget.\n",
+    feedback: str = "Blocked.\n",
+) -> None:
+    writes: list[tuple[Path, str | bytes]] = []
+    if assignment is not None:
+        writes.append((task_dir / runner.IMPLEMENTOR_PROMPT_FILENAME, assignment))
+    if proposal is not None:
+        writes.append((task_dir / runner.PROPOSED_PLAN_FILENAME, proposal))
+    if verdict == "blocked":
+        writes.append((task_dir / runner.PLANNER_FEEDBACK_FILENAME, feedback))
+    writes.append((task_dir / runner.VERDICT_FILENAME, f'{{"verdict": "{verdict}"}}'))
+    agents.queue(AgentOutcome(writes=tuple(writes)))
+
+
+def queue_implementation(
+    agents: ExternalAgents,
+    cycle_dir: Path,
+    *,
+    report: str | None = "Implemented and checked.\n",
+) -> None:
+    if report is None:
+        agents.queue(AgentOutcome())
+    else:
+        agents.queue(
+            AgentOutcome(
+                writes=((cycle_dir / runner.IMPLEMENTOR_FEEDBACK_FILENAME, report),)
+            )
+        )
+
+
+def queue_review(
+    agents: ExternalAgents,
+    cycle_dir: Path,
+    verdict: str = "complete",
+    feedback: str = "The checks pass.\n",
+) -> None:
     agents.queue(
-        AgentOutcome(),
         AgentOutcome(
             writes=(
-                (cycle_dir / runner.FEEDBACK_FILENAME, "The checks pass.\n"),
+                (cycle_dir / runner.PLANNER_FEEDBACK_FILENAME, feedback),
                 (cycle_dir / runner.VERDICT_FILENAME, f'{{"verdict": "{verdict}"}}'),
             )
         ),
     )
 
 
-def queue_successful_cycle(agents: ExternalAgents, cycle_dir: Path, verdict: str = "accept") -> None:
-    agents.queue(
-        AgentOutcome(
-            writes=(
-                (
-                    cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME,
-                    "Implement the widget.\n",
-                ),
-            )
-        )
-    )
-    queue_successful_continuation(agents, cycle_dir, verdict)
+def queue_successful_continuation(agents: ExternalAgents, cycle_dir: Path, verdict: str = "complete") -> None:
+    queue_implementation(agents, cycle_dir)
+    queue_review(agents, cycle_dir, verdict=verdict)
+
+
+
+
+def queue_successful_cycle(agents: ExternalAgents, cycle_dir: Path, verdict: str = "complete") -> None:
+    queue_plan(agents, cycle_dir.parent)
+    queue_successful_continuation(agents, cycle_dir, verdict=verdict)
+
+
 
 
 def queue_cycles(agents: ExternalAgents, topic_dir: Path, decisions: list[str]) -> list[Path]:
-    cycle_dirs = [runner.derive_cycle_dir(topic_dir, number) for number in range(1, len(decisions) + 1)]
+    cycle_dirs = [
+        runner.derive_cycle_dir(topic_dir, 1, number) for number in range(1, len(decisions) + 1)
+    ]
     queue_successful_cycle(agents, cycle_dirs[0], verdict=decisions[0])
     for cycle_dir, decision in zip(cycle_dirs[1:], decisions[1:]):
         queue_successful_continuation(agents, cycle_dir, verdict=decision)
     return cycle_dirs
 
 
+
+
 def snapshot_attempt_files(cycle_dir: Path) -> dict[str, bytes]:
+    if not cycle_dir.is_dir():
+        return {}
     return {
         file_path.name: file_path.read_bytes()
         for file_path in cycle_dir.iterdir()
@@ -3543,30 +3636,48 @@ def assert_attempt_files_unchanged(cycle_dir: Path, snapshot: dict[str, bytes]) 
 
 
 def assert_cycle_artefacts_complete(cycle_dir: Path) -> None:
-    for turn in ("plan", "implement", "review"):
-        attempt = runner.Attempt(cycle_dir, turn, 1)
+    task_dir = cycle_dir.parent
+    for turn, attempt_dir in (("plan", task_dir), ("implement", cycle_dir), ("review", cycle_dir)):
+        attempt = runner.Attempt(attempt_dir, turn, 1)
         assert attempt.transcript_path.is_file()
         assert attempt.stderr_path.is_file()
         assert attempt.handoff_path.is_file()
-    plan_attempt = runner.Attempt(cycle_dir, "plan", 1)
+    plan_attempt = runner.Attempt(task_dir, "plan", 1)
     assert plan_attempt.chat_stdout_path.is_file()
     assert plan_attempt.chat_stderr_path.is_file()
-    assert (cycle_dir / runner.FEEDBACK_FILENAME).is_file()
+    assert (cycle_dir / runner.PLANNER_FEEDBACK_FILENAME).is_file()
     assert (cycle_dir / runner.VERDICT_FILENAME).is_file()
 
 
-def find_requests_with_turn(agents: ExternalAgents, turn: str, cycle: int | None = None) -> list[AgentRequest]:
+
+
+def find_requests_with_turn(
+    agents: ExternalAgents,
+    turn: str,
+    cycle: int | None = None,
+    task: int | None = None,
+) -> list[AgentRequest]:
     return [
         request
         for request in agents.requests
         if request.handoff is not None
         and request.handoff["turn"] == turn
         and (cycle is None or request.handoff["cycle"] == cycle)
+        and (task is None or request.handoff["task"] == task)
     ]
 
 
-def find_request_with_turn(agents: ExternalAgents, turn: str, cycle: int | None = None) -> AgentRequest:
-    return find_requests_with_turn(agents, turn, cycle)[0]
+
+
+def find_request_with_turn(
+    agents: ExternalAgents,
+    turn: str,
+    cycle: int | None = None,
+    task: int | None = None,
+) -> AgentRequest:
+    return find_requests_with_turn(agents, turn, cycle, task)[0]
+
+
 
 
 def arrange_text_pipe(disconnected: bool) -> tuple[io.TextIOWrapper, int | None]:
@@ -3651,8 +3762,8 @@ def test_first_use_refusals_pin_nothing_and_a_corrected_command_succeeds(
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    specifications_path = cycle_dir / runner.SPECIFICATIONS_FILENAME
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    specifications_path = topic_dir / runner.SPECIFICATIONS_FILENAME
     if failure == "missing brief":
         specifications_path.unlink()
     if failure == "blank brief":
@@ -3718,14 +3829,14 @@ def test_first_launch_pins_configuration_and_a_bare_rerun_resumes_it(
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     manifest_path = runner.derive_manifest_path(topic_dir)
     agents = ExternalAgents(monkeypatch, topic_dir)
     agents.queue(
         AgentOutcome(
             writes=(
                 (
-                    cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME,
+                    cycle_dir.parent / runner.IMPLEMENTOR_PROMPT_FILENAME,
                     "Stale but valid-looking instructions.\n",
                 ),
             ),
@@ -3789,47 +3900,47 @@ def test_restart_repeats_only_unconfirmed_work(
     -> ExternalAgents (substituted for spawn_process: replay successful turns, then a
        failed native completion on the chosen turn)
     -> main with the full first-use arguments (real: pin configuration, then run)
-    -> run_cycle (real) -> execute_turn (real) -> run_session (real)
+    -> execute_turn (real) -> run_session (real)
     -> main with a bare rerun (real: resume the established sessions).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
     successful_plan = AgentOutcome(
         writes=(
-            (
-                cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME,
-                "Implement the widget.\n",
-            ),
+            (task_dir / runner.IMPLEMENTOR_PROMPT_FILENAME, "Implement the widget.\n"),
+            (task_dir / runner.PROPOSED_PLAN_FILENAME, "# Plan\n"),
+            (task_dir / runner.VERDICT_FILENAME, '{"verdict": "ready"}'),
         )
     )
-    accepting_review_writes = (
-        (cycle_dir / runner.FEEDBACK_FILENAME, "The checks pass.\n"),
-        (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "accept"}'),
+    completing_review_writes = (
+        (cycle_dir / runner.PLANNER_FEEDBACK_FILENAME, "The checks pass.\n"),
+        (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "complete"}'),
     )
     match interrupted:
         case "plan":
             agents.queue(AgentOutcome(completion="failed"))
             rerun_outcomes = [
                 successful_plan,
-                AgentOutcome(),
-                AgentOutcome(writes=accepting_review_writes),
+                AgentOutcome(writes=((cycle_dir / runner.IMPLEMENTOR_FEEDBACK_FILENAME, "Done.\n"),)),
+                AgentOutcome(writes=completing_review_writes),
             ]
         case "implement":
             agents.queue(successful_plan, AgentOutcome(completion="failed"))
             rerun_outcomes = [
-                AgentOutcome(),
-                AgentOutcome(writes=accepting_review_writes),
+                AgentOutcome(writes=((cycle_dir / runner.IMPLEMENTOR_FEEDBACK_FILENAME, "Done.\n"),)),
+                AgentOutcome(writes=completing_review_writes),
             ]
         case "review":
             agents.queue(
                 successful_plan,
-                AgentOutcome(),
-                AgentOutcome(completion="failed", writes=accepting_review_writes),
+                AgentOutcome(writes=((cycle_dir / runner.IMPLEMENTOR_FEEDBACK_FILENAME, "Done.\n"),)),
+                AgentOutcome(completion="failed", writes=completing_review_writes),
             )
-            rerun_outcomes = [AgentOutcome(writes=accepting_review_writes)]
+            rerun_outcomes = [AgentOutcome(writes=completing_review_writes)]
 
     first_status = runner.main(build_run_arguments(working_dir))
 
@@ -3837,7 +3948,8 @@ def test_restart_repeats_only_unconfirmed_work(
     capfd.readouterr()
     loaded_topic = runner.load_topic(topic_dir)
     assert loaded_topic.next_turn == interrupted
-    attempt_snapshot = snapshot_attempt_files(cycle_dir)
+    task_snapshot = snapshot_attempt_files(task_dir)
+    cycle_snapshot = snapshot_attempt_files(cycle_dir)
     first_request_count = len(agents.requests)
 
     agents.queue(*rerun_outcomes)
@@ -3850,13 +3962,16 @@ def test_restart_repeats_only_unconfirmed_work(
         "review": ["plan", "implement", "review", "review"],
     }[interrupted]
     assert agents.turns() == expected_turns
-    assert_attempt_files_unchanged(cycle_dir, attempt_snapshot)
+    assert_attempt_files_unchanged(task_dir, task_snapshot)
+    assert_attempt_files_unchanged(cycle_dir, cycle_snapshot)
     role_name = runner.TURN_ROLES[interrupted]
     established_session_id = getattr(loaded_topic, role_name).session_id
     assert established_session_id is not None
     retry_request = agents.requests[first_request_count]
     assert read_option_value(retry_request.command, "--resume") == established_session_id
     assert "--session-id" not in retry_request.command
+
+
 
 
 def test_valid_looking_outputs_with_pending_progress_are_replaced_by_the_retry(
@@ -3871,7 +3986,7 @@ def test_valid_looking_outputs_with_pending_progress_are_replaced_by_the_retry(
     test
     -> ExternalAgents (substituted for spawn_process: replay a plan stream without a
        completion record after writing a valid-looking implementor prompt)
-    -> main (real: pin configuration and run) -> run_cycle (real)
+    -> main (real: pin configuration and run)
     -> execute_turn (real) -> confirm_native_success (real: missing completion)
     -> main with a bare rerun (real: allocate the next plan attempt and replace the
        prompt output).
@@ -3879,8 +3994,9 @@ def test_valid_looking_outputs_with_pending_progress_are_replaced_by_the_retry(
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
-    implementor_prompt_path = cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    implementor_prompt_path = task_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
     agents = ExternalAgents(monkeypatch, topic_dir)
     agents.queue(
         AgentOutcome(
@@ -3897,12 +4013,20 @@ def test_valid_looking_outputs_with_pending_progress_are_replaced_by_the_retry(
     assert implementor_prompt_path.read_text() == "Stale instructions.\n"
 
     agents.queue(
-        AgentOutcome(writes=((implementor_prompt_path, "Fresh instructions.\n"),)),
-        AgentOutcome(),
         AgentOutcome(
             writes=(
-                (cycle_dir / runner.FEEDBACK_FILENAME, "The checks pass.\n"),
-                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "accept"}'),
+                (implementor_prompt_path, "Fresh instructions.\n"),
+                (task_dir / runner.PROPOSED_PLAN_FILENAME, "# Plan\n"),
+                (task_dir / runner.VERDICT_FILENAME, '{"verdict": "ready"}'),
+            )
+        ),
+        AgentOutcome(
+            writes=((cycle_dir / runner.IMPLEMENTOR_FEEDBACK_FILENAME, "Done.\n"),)
+        ),
+        AgentOutcome(
+            writes=(
+                (cycle_dir / runner.PLANNER_FEEDBACK_FILENAME, "The checks pass.\n"),
+                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "complete"}'),
             )
         ),
     )
@@ -3911,8 +4035,10 @@ def test_valid_looking_outputs_with_pending_progress_are_replaced_by_the_retry(
     assert second_status == 0
     assert agents.turns() == ["plan", "plan", "implement", "review"]
     assert implementor_prompt_path.read_text() == "Fresh instructions.\n"
-    assert (cycle_dir / "plan-02.handoff.json").is_file()
-    assert (cycle_dir / "plan-01.handoff.json").is_file()
+    assert (task_dir / "plan-02.handoff.json").is_file()
+    assert (task_dir / "plan-01.handoff.json").is_file()
+
+
 
 
 def test_pi_failed_reply_with_zero_exit_leaves_its_turn_pending(
@@ -3927,19 +4053,20 @@ def test_pi_failed_reply_with_zero_exit_leaves_its_turn_pending(
     test
     -> ExternalAgents (substituted for spawn_process: replay Pi's failed reply and the
        session file through the real cat)
-    -> main (real: pin configuration and run) -> run_cycle (real)
+    -> main (real: pin configuration and run)
     -> execute_turn (real) -> run_session (real) -> confirm_native_success (real).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
     agents.queue(
         AgentOutcome(
             writes=(
                 (
-                    cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME,
+                    task_dir / runner.IMPLEMENTOR_PROMPT_FILENAME,
                     "This reply failed.\n",
                 ),
             ),
@@ -3958,12 +4085,14 @@ def test_pi_failed_reply_with_zero_exit_leaves_its_turn_pending(
     assert loaded_topic.implementation_attempt is None
     assert agents.turns() == ["plan"]
     assert not list(cycle_dir.glob("implement-*"))
-    assert (cycle_dir / "plan-01.jsonl").read_bytes() == native_records(
+    assert (task_dir / "plan-01.jsonl").read_bytes() == native_records(
         "pi",
         loaded_topic.planner.session_id,
         working_dir,
         "failed",
     )
+
+
 
 
 @pytest.mark.parametrize("active", ["planner create-chat", "implement turn"])
@@ -3991,12 +4120,12 @@ def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     fifo_path = tmp_path / "held-stream.fifo"
     os.mkfifo(fifo_path)
     runner_finished = threading.Event()
     agents = ExternalAgents(monkeypatch, topic_dir)
-    implementor_prompt_path = cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME
+    implementor_prompt_path = cycle_dir.parent / runner.IMPLEMENTOR_PROMPT_FILENAME
     stdout_capture: CapturedBinaryStdout | None = None
     if active == "planner create-chat":
         agents.queue(AgentOutcome(hold_open_path=fifo_path))
@@ -4009,7 +4138,19 @@ def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
     else:
         agents.queue(
             AgentOutcome(),
-            AgentOutcome(writes=((implementor_prompt_path, "Implement it.\n"),)),
+            AgentOutcome(
+                writes=(
+                    (implementor_prompt_path, "Implement it.\n"),
+                    (
+                        cycle_dir.parent / runner.PROPOSED_PLAN_FILENAME,
+                        "# Plan\n",
+                    ),
+                    (
+                        cycle_dir.parent / runner.VERDICT_FILENAME,
+                        '{"verdict": "ready"}',
+                    ),
+                )
+            ),
             AgentOutcome(hold_open_path=fifo_path),
         )
         stdout_capture = CapturedBinaryStdout()
@@ -4048,7 +4189,7 @@ def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
         pass
     loaded_topic = runner.load_topic(topic_dir)
     if active == "planner create-chat":
-        create_chat_attempt = runner.Attempt(cycle_dir, "plan", 1)
+        create_chat_attempt = runner.Attempt(cycle_dir.parent, "plan", 1)
         assert create_chat_attempt.chat_stdout_path.is_file()
         assert create_chat_attempt.chat_stderr_path.is_file()
         assert loaded_topic.planner.session_id is None
@@ -4071,11 +4212,13 @@ def test_cancelled_child_is_emptied_and_the_rerun_retries_correctly(
         )
         request_count = len(agents.requests)
         agents.queue(
-            AgentOutcome(),
+            AgentOutcome(
+                writes=((cycle_dir / runner.IMPLEMENTOR_FEEDBACK_FILENAME, "Done.\n"),)
+            ),
             AgentOutcome(
                 writes=(
-                    (cycle_dir / runner.FEEDBACK_FILENAME, "The checks pass.\n"),
-                    (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "accept"}'),
+                    (cycle_dir / runner.PLANNER_FEEDBACK_FILENAME, "The checks pass.\n"),
+                    (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "complete"}'),
                 )
             ),
         )
@@ -4107,22 +4250,32 @@ def test_cancellation_between_turns_keeps_the_confirmed_turn(
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
     agents.queue(
         AgentOutcome(
             writes=(
                 (
-                    cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME,
+                    cycle_dir.parent / runner.IMPLEMENTOR_PROMPT_FILENAME,
                     "Implement the widget.\n",
+                ),
+                (
+                    cycle_dir.parent / runner.PROPOSED_PLAN_FILENAME,
+                    "# Plan\n",
+                ),
+                (
+                    cycle_dir.parent / runner.VERDICT_FILENAME,
+                    '{"verdict": "ready"}',
                 ),
             )
         ),
-        AgentOutcome(),
+        AgentOutcome(
+            writes=((cycle_dir / runner.IMPLEMENTOR_FEEDBACK_FILENAME, "Done.\n"),)
+        ),
         AgentOutcome(
             writes=(
-                (cycle_dir / runner.FEEDBACK_FILENAME, "The checks pass.\n"),
-                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "accept"}'),
+                (cycle_dir / runner.PLANNER_FEEDBACK_FILENAME, "The checks pass.\n"),
+                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "complete"}'),
             ),
             signal_runner_at_launch=signal.SIGTERM,
         ),
@@ -4144,8 +4297,8 @@ def test_cancellation_between_turns_keeps_the_confirmed_turn(
     agents.queue(
         AgentOutcome(
             writes=(
-                (cycle_dir / runner.FEEDBACK_FILENAME, "The checks pass.\n"),
-                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "accept"}'),
+                (cycle_dir / runner.PLANNER_FEEDBACK_FILENAME, "The checks pass.\n"),
+                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "complete"}'),
             )
         )
     )
@@ -4153,7 +4306,7 @@ def test_cancellation_between_turns_keeps_the_confirmed_turn(
 
     assert second_status == 0
     assert agents.turns() == ["plan", "implement", "review", "review"]
-    assert not (topic_dir / "cycle-02").exists()
+    assert not (topic_dir / "task-02").exists()
 
 
 def test_cancellation_during_progress_save_keeps_confirmed_turn(
@@ -4174,7 +4327,7 @@ def test_cancellation_during_progress_save_keeps_confirmed_turn(
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
     real_save_topic = runner.save_topic
 
@@ -4188,12 +4341,22 @@ def test_cancellation_during_progress_save_keeps_confirmed_turn(
         AgentOutcome(
             writes=(
                 (
-                    cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME,
+                    cycle_dir.parent / runner.IMPLEMENTOR_PROMPT_FILENAME,
                     "Implement the widget.\n",
+                ),
+                (
+                    cycle_dir.parent / runner.PROPOSED_PLAN_FILENAME,
+                    "# Plan\n",
+                ),
+                (
+                    cycle_dir.parent / runner.VERDICT_FILENAME,
+                    '{"verdict": "ready"}',
                 ),
             )
         ),
-        AgentOutcome(),
+        AgentOutcome(
+            writes=((cycle_dir / runner.IMPLEMENTOR_FEEDBACK_FILENAME, "Done.\n"),)
+        ),
     )
 
     first_status = runner.main(build_run_arguments(working_dir))
@@ -4211,8 +4374,8 @@ def test_cancellation_during_progress_save_keeps_confirmed_turn(
     agents.queue(
         AgentOutcome(
             writes=(
-                (cycle_dir / runner.FEEDBACK_FILENAME, "The checks pass.\n"),
-                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "accept"}'),
+                (cycle_dir / runner.PLANNER_FEEDBACK_FILENAME, "The checks pass.\n"),
+                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "complete"}'),
             )
         )
     )
@@ -4223,13 +4386,13 @@ def test_cancellation_during_progress_save_keeps_confirmed_turn(
 
 
 @pytest.mark.parametrize("disconnected", ["stdout", "stderr", "both"])
-def test_disconnected_readers_do_not_change_an_accepted_run(
+def test_disconnected_readers_do_not_change_a_completed_run(
     monkeypatch: pytest.MonkeyPatch,
     root_dir: Path,
     working_dir: Path,
     disconnected: str,
 ) -> None:
-    """Keep every artefact and the accepted outcome when live readers vanish.
+    """Keep every artefact and the completed outcome when live readers vanish.
 
     Relevant call order:
     test
@@ -4237,12 +4400,13 @@ def test_disconnected_readers_do_not_change_an_accepted_run(
        Codex implementor through the real cat)
     -> main with sys.stdout and sys.stderr over real pipes whose selected readers are
        closed (real: pin configuration and run every turn)
-    -> run_cycle (real) -> execute_turn (real) -> run_process (real)
+    -> execute_turn (real) -> run_process (real)
     -> create_agent_chat (real: its output stays out of stdout).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
     agents.queue(AgentOutcome())
     queue_successful_cycle(agents, cycle_dir)
@@ -4263,56 +4427,64 @@ def test_disconnected_readers_do_not_change_an_accepted_run(
     assert status == 0
     assert agents.turns() == ["plan", "implement", "review"]
     assert_cycle_artefacts_complete(cycle_dir)
-    assert runner.load_topic(topic_dir).next_turn == "accepted"
-    feedback_path = cycle_dir / runner.FEEDBACK_FILENAME
+    assert runner.load_topic(topic_dir).next_turn == "complete"
+    feedback_path = cycle_dir / runner.PLANNER_FEEDBACK_FILENAME
     if disconnected == "stderr":
         expected_stdout = b"".join(
-            runner.Attempt(cycle_dir, turn, 1).transcript_path.read_bytes() for turn in ("plan", "implement", "review")
+            [
+                runner.Attempt(task_dir, "plan", 1).transcript_path.read_bytes(),
+                runner.Attempt(cycle_dir, "implement", 1).transcript_path.read_bytes(),
+                runner.Attempt(cycle_dir, "review", 1).transcript_path.read_bytes(),
+            ]
         )
         assert captured_stdout == expected_stdout
     if disconnected == "stdout":
-        assert f"accepted: topic widget cycle 01 feedback {feedback_path}" in captured_stderr.decode()
+        assert f"complete: topic widget task 01 cycle 01 feedback {feedback_path}" in captured_stderr.decode()
         assert feedback_path.is_file()
 
 
-def test_acceptance_diagnostic_names_the_readable_feedback(
+
+
+def test_completion_diagnostic_names_the_readable_feedback(
     monkeypatch: pytest.MonkeyPatch,
     root_dir: Path,
     working_dir: Path,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """Report acceptance once with the absolute, readable feedback path.
+    """Report completion once with the absolute, readable feedback path.
 
     Relevant call order:
     test
-    -> ExternalAgents (substituted for spawn_process: replay an accepting cycle)
-    -> main (real: pin configuration and run every turn) -> run_cycle (real)
-    -> report (real: one accepted diagnostic on stderr).
+    -> ExternalAgents (substituted for spawn_process: replay a completing cycle)
+    -> main (real: pin configuration and run every turn)
+    -> report (real: one complete diagnostic on stderr).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
     queue_successful_cycle(agents, cycle_dir)
 
     status = runner.main(build_run_arguments(working_dir))
 
     stderr = capfd.readouterr().err
-    feedback_path = cycle_dir / runner.FEEDBACK_FILENAME
+    feedback_path = cycle_dir / runner.PLANNER_FEEDBACK_FILENAME
     assert status == 0
-    assert f"accepted: topic widget cycle 01 feedback {feedback_path}" in stderr
+    assert f"complete: topic widget task 01 cycle 01 feedback {feedback_path}" in stderr
     assert feedback_path.read_text() == "The checks pass.\n"
-    assert runner.load_topic(topic_dir).next_turn == "accepted"
+    assert runner.load_topic(topic_dir).next_turn == "complete"
+
+
 
 
 @pytest.mark.parametrize(
     ("decisions", "budget", "expected_status", "expected_turns", "cycle_names"),
     [
-        (["accept"], 1, 0, ["plan", "implement", "review"], ["cycle-01"]),
+        (["complete"], 1, 0, ["plan", "implement", "review"], ["cycle-01"]),
         (["reject"], 1, 1, ["plan", "implement", "review"], ["cycle-01"]),
         (
-            ["reject", "accept"],
+            ["reject", "complete"],
             2,
             0,
             ["plan", "implement", "review", "implement", "review"],
@@ -4338,14 +4510,14 @@ def test_review_outcome_and_remaining_budget(
     expected_turns: list[str],
     cycle_names: list[str],
 ) -> None:
-    """Continue rejected work until an acceptance or the invocation budget ends.
+    """Continue rejected work until completion or the invocation budget ends.
 
     Relevant call order:
     test
     -> ExternalAgents (substituted for spawn_process: replay each arranged cycle)
     -> main (real: pin configuration, then run the budget) -> run_topic (real)
-    -> continue_rejected_cycle (real between cycles) -> run_cycle (real)
-    -> report_cycle_verdict and report_budget_exhausted (real diagnostics).
+    -> continue_rejected_cycle (real between cycles)
+    -> report the review outcome and any budget diagnostic (real).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
@@ -4356,22 +4528,26 @@ def test_review_outcome_and_remaining_budget(
     status = runner.main(build_run_arguments(working_dir, max_cycles=budget))
 
     stderr = capfd.readouterr().err
+    task_dir = runner.derive_task_dir(topic_dir, 1)
     assert status == expected_status
     assert agents.turns() == expected_turns
-    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == cycle_names
+    assert sorted(path.name for path in task_dir.glob("cycle-*")) == cycle_names
     assert len(agents.requests) == len(expected_turns)
     assert [json.loads((cycle_dir / runner.VERDICT_FILENAME).read_text()) for cycle_dir in cycle_dirs] == [
         {"verdict": decision} for decision in decisions
     ]
-    assert all((cycle_dir / runner.FEEDBACK_FILENAME).read_text().strip() for cycle_dir in cycle_dirs)
-    last_feedback_path = cycle_dirs[-1] / runner.FEEDBACK_FILENAME
+    assert all((cycle_dir / runner.PLANNER_FEEDBACK_FILENAME).read_text().strip() for cycle_dir in cycle_dirs)
+    last_feedback_path = cycle_dirs[-1] / runner.PLANNER_FEEDBACK_FILENAME
+    last_cycle = len(cycle_dirs)
     if expected_status == 0:
-        assert f"accepted: topic widget cycle {len(cycle_dirs):02d} feedback {last_feedback_path}" in stderr
+        assert f"complete: topic widget task 01 cycle {last_cycle:02d} feedback {last_feedback_path}" in stderr
     else:
         assert stderr.splitlines()[-2:] == [
-            f"rejected: topic widget cycle {len(cycle_dirs):02d} feedback {last_feedback_path}",
-            f"budget of {budget} cycles exhausted: topic widget last cycle {len(cycle_dirs):02d} rejected, feedback {last_feedback_path}",
+            f"rejected: topic widget task 01 cycle {last_cycle:02d} feedback {last_feedback_path}",
+            f"budget of {budget} cycles exhausted: topic widget task 01 cycle {last_cycle:02d} rejected, feedback {last_feedback_path}",
         ]
+
+
 
 
 def test_rejected_work_survives_interrupted_continuation(
@@ -4384,21 +4560,22 @@ def test_rejected_work_survives_interrupted_continuation(
 
     Relevant call order:
     test
-    -> ExternalAgents (substituted for spawn_process: replay an accepting retry and
+    -> ExternalAgents (substituted for spawn_process: replay a completing retry and
        fail the continuation implementation inside the first invocation)
     -> main with a budget of two (real: pin configuration, reject cycle 01, then
        record and start continuation cycle 02)
-    -> run_cycle (real) -> execute_turn (real) -> run_session (real: the failed
-       implementation leaves its unconfirmed attempt files)
+    -> execute_turn (real) -> run_session (real: the failed implementation leaves its
+       unconfirmed attempt files)
     -> main with a bare rerun (real: resume cycle 02 from its unconfirmed
-       implementation and accept it).
+       implementation and complete it).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
-    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 2)
-    cycle_01_feedback_path = cycle_01_dir / runner.FEEDBACK_FILENAME
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 1, 2)
+    cycle_01_feedback_path = cycle_01_dir / runner.PLANNER_FEEDBACK_FILENAME
     agents = ExternalAgents(monkeypatch, topic_dir)
     queue_successful_cycle(agents, cycle_01_dir, verdict="reject")
     agents.queue(AgentOutcome(completion="failed"))
@@ -4420,15 +4597,19 @@ def test_rejected_work_survives_interrupted_continuation(
         "review",
     ]
     assert (
+        interrupted_topic.current_task,
         interrupted_topic.current_cycle,
         interrupted_topic.next_turn,
-        interrupted_topic.feedback_cycle,
-    ) == (2, "implement", 1)
+    ) == (1, 2, "implement")
+    expected_read_paths = {
+        "implementor_prompt_path": str(task_dir / runner.IMPLEMENTOR_PROMPT_FILENAME),
+        "rejection_01_path": str(cycle_01_feedback_path),
+    }
     continuation_read_paths = [
         request.handoff["read_paths"]
         for request in find_requests_with_turn(agents, "implement", cycle=2)
     ]
-    assert continuation_read_paths == [{"previous_feedback_path": str(cycle_01_feedback_path)}] * 2
+    assert continuation_read_paths == [expected_read_paths] * 2
     review_handoff = find_request_with_turn(agents, "review", cycle=2).handoff
     assert [item["outcome"] for item in review_handoff["implementation_attempts"]] == [
         "unconfirmed",
@@ -4436,9 +4617,11 @@ def test_rejected_work_survives_interrupted_continuation(
     ]
     assert_attempt_files_unchanged(cycle_02_dir, interrupted_snapshot)
     loaded_topic = runner.load_topic(topic_dir)
-    assert loaded_topic.next_turn == "accepted"
+    assert loaded_topic.next_turn == "complete"
     assert loaded_topic.planner.session_id == interrupted_topic.planner.session_id
     assert loaded_topic.implementor.session_id == interrupted_topic.implementor.session_id
+
+
 
 
 def test_unrecorded_next_directory_leaves_the_confirmed_rejection_untouched(
@@ -4460,7 +4643,7 @@ def test_unrecorded_next_directory_leaves_the_confirmed_rejection_untouched(
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
     queue_successful_cycle(agents, cycle_01_dir, verdict="reject")
     assert runner.main(build_run_arguments(working_dir, max_cycles=1)) == 1
@@ -4468,7 +4651,7 @@ def test_unrecorded_next_directory_leaves_the_confirmed_rejection_untouched(
     rejected_topic = runner.load_topic(topic_dir)
     rejected_snapshot = snapshot_files(cycle_01_dir)
     requests_before = len(agents.requests)
-    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 2)
+    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 1, 2)
     cycle_02_dir.mkdir()
     marker_path = cycle_02_dir / "marker.txt"
     marker_path.write_text("keep")
@@ -4494,19 +4677,19 @@ def test_recorded_continuation_with_missing_directory_resumes_from_confirmed_rej
 
     Relevant call order:
     test
-    -> ExternalAgents (substituted for spawn_process: reject cycle 01, then accept
+    -> ExternalAgents (substituted for spawn_process: reject cycle 01, then complete
        the recorded continuation)
     -> main with budget one (real: pin configuration and reject cycle 01)
-    -> save_topic (real: record what continue_rejected_cycle records before mkdir)
-    -> main with a bare rerun (real) -> run_cycle (real) -> execute_turn (real)
-    -> ensure_current_cycle_dir (real: recreate cycle 02 without planning).
+    -> save_topic (real: record the implement state for cycle 02 before its creation)
+    -> main with a bare rerun (real) -> execute_turn (real: recreate cycle 02).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
-    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 2)
-    cycle_01_feedback_path = cycle_01_dir / runner.FEEDBACK_FILENAME
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 1, 2)
+    cycle_01_feedback_path = cycle_01_dir / runner.PLANNER_FEEDBACK_FILENAME
     agents = ExternalAgents(monkeypatch, topic_dir)
     queue_successful_cycle(agents, cycle_01_dir, verdict="reject")
     assert runner.main(build_run_arguments(working_dir, max_cycles=1)) == 1
@@ -4518,7 +4701,6 @@ def test_recorded_continuation_with_missing_directory_resumes_from_confirmed_rej
             rejected_topic,
             current_cycle=2,
             next_turn="implement",
-            feedback_cycle=1,
             implementation_attempt=None,
         ),
     )
@@ -4529,16 +4711,22 @@ def test_recorded_continuation_with_missing_directory_resumes_from_confirmed_rej
     assert status == 0
     assert agents.turns()[-2:] == ["implement", "review"]
     implement_request = find_request_with_turn(agents, "implement", cycle=2)
-    assert implement_request.handoff["read_paths"] == {"previous_feedback_path": str(cycle_01_feedback_path)}
-    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == [
+    assert implement_request.handoff["read_paths"] == {
+        "implementor_prompt_path": str(task_dir / runner.IMPLEMENTOR_PROMPT_FILENAME),
+        "rejection_01_path": str(cycle_01_feedback_path),
+    }
+    assert sorted(path.name for path in task_dir.glob("cycle-*")) == [
         "cycle-01",
         "cycle-02",
     ]
-    assert not (cycle_02_dir / runner.SPECIFICATIONS_FILENAME).exists()
+    assert not (cycle_02_dir / "SPECIFICATIONS.md").exists()
     assert list(cycle_02_dir.glob("plan-*")) == []
     loaded_topic = runner.load_topic(topic_dir)
+    assert loaded_topic.next_turn == "complete"
     assert loaded_topic.planner.session_id == rejected_topic.planner.session_id
     assert loaded_topic.implementor.session_id == rejected_topic.implementor.session_id
+
+
 
 
 def test_default_budget_stops_after_five_rejections_and_a_fresh_run_resumes(
@@ -4552,10 +4740,10 @@ def test_default_budget_stops_after_five_rejections_and_a_fresh_run_resumes(
     Relevant call order:
     test
     -> ExternalAgents (substituted for spawn_process: reject five cycles, then
-       accept the fresh invocation's continuation)
+       complete the fresh invocation's continuation)
     -> main (real: pin configuration and exhaust the default budget)
     -> run_topic (real) -> continue_rejected_cycle (real between cycles)
-    -> report_budget_exhausted (real diagnostic)
+    -> budget diagnostic (real)
     -> main with a bare rerun (real: record cycle 06 and finish it).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
@@ -4567,16 +4755,17 @@ def test_default_budget_stops_after_five_rejections_and_a_fresh_run_resumes(
     first_status = runner.main(build_run_arguments(working_dir))
 
     first_stderr = capfd.readouterr().err
-    last_feedback_path = cycle_dirs[-1] / runner.FEEDBACK_FILENAME
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    last_feedback_path = cycle_dirs[-1] / runner.PLANNER_FEEDBACK_FILENAME
     assert first_status == 1
     assert first_stderr.splitlines()[-1] == (
-        f"budget of 5 cycles exhausted: topic widget last cycle 05 rejected, feedback {last_feedback_path}"
+        f"budget of 5 cycles exhausted: topic widget task 01 cycle 05 rejected, feedback {last_feedback_path}"
     )
     assert agents.turns() == ["plan", "implement", "review"] + ["implement", "review"] * 4
-    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == [f"cycle-{number:02d}" for number in range(1, 6)]
+    assert sorted(path.name for path in task_dir.glob("cycle-*")) == [f"cycle-{number:02d}" for number in range(1, 6)]
     exhausted_topic = runner.load_topic(topic_dir)
     assert (exhausted_topic.current_cycle, exhausted_topic.next_turn) == (5, "rejected")
-    cycle_06_dir = runner.derive_cycle_dir(topic_dir, 6)
+    cycle_06_dir = runner.derive_cycle_dir(topic_dir, 1, 6)
     assert not cycle_06_dir.exists()
 
     queue_successful_continuation(agents, cycle_06_dir)
@@ -4586,31 +4775,34 @@ def test_default_budget_stops_after_five_rejections_and_a_fresh_run_resumes(
     assert agents.turns()[-2:] == ["implement", "review"]
     assert cycle_06_dir.is_dir()
     assert list(cycle_06_dir.glob("plan-*")) == []
-    assert not (cycle_06_dir / runner.SPECIFICATIONS_FILENAME).exists()
+    assert not (cycle_06_dir / "SPECIFICATIONS.md").exists()
     resumed_topic = runner.load_topic(topic_dir)
     assert resumed_topic.current_cycle == 6
+    assert resumed_topic.next_turn == "complete"
     assert resumed_topic.planner.session_id == exhausted_topic.planner.session_id
     assert resumed_topic.implementor.session_id == exhausted_topic.implementor.session_id
 
 
-def test_bare_rerun_after_acceptance_refuses_and_names_the_feedback(
+
+
+def test_bare_rerun_after_completion_refuses_and_names_the_feedback(
     monkeypatch: pytest.MonkeyPatch,
     root_dir: Path,
     working_dir: Path,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """Refuse a rerun on an accepted cycle and direct the operator to prepare.
+    """Refuse a rerun on a completed topic and name its topic-wide feedback.
 
     Relevant call order:
     test
-    -> ExternalAgents (substituted for spawn_process: replay an accepting cycle)
+    -> ExternalAgents (substituted for spawn_process: replay a completing cycle)
     -> main (real: pin configuration and run every turn)
-    -> main with a bare rerun (real: report the accepted cycle, launch nothing).
+    -> main with a bare rerun (real: report the completed cycle, launch nothing).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
     queue_successful_cycle(agents, cycle_dir)
     assert runner.main(build_run_arguments(working_dir)) == 0
@@ -4620,11 +4812,13 @@ def test_bare_rerun_after_acceptance_refuses_and_names_the_feedback(
 
     stderr = capfd.readouterr().err
     assert status == 1
-    assert "cycle 01" in stderr
-    assert str(cycle_dir / runner.FEEDBACK_FILENAME) in stderr
-    assert "prepare" in stderr
+    assert "task 01 cycle 01" in stderr
+    assert str(cycle_dir / runner.PLANNER_FEEDBACK_FILENAME) in stderr
+    assert "already complete" in stderr
     assert agents.turns() == ["plan", "implement", "review"]
-    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == ["cycle-01"]
+    assert sorted(path.name for path in runner.derive_task_dir(topic_dir, 1).glob("cycle-*")) == ["cycle-01"]
+
+
 
 
 @pytest.mark.parametrize("budget", ["0", "-1", "two", ""])
@@ -4658,140 +4852,40 @@ def test_invalid_budget_launches_nothing(
     assert agents.requests == []
 
 
-@pytest.mark.parametrize(
-    (
-        "verdict",
-        "trailing_outcomes",
-        "first_max_cycles",
-        "first_status",
-        "prepare_arguments",
-        "new_cycle_number",
-    ),
-    [
-        pytest.param("reject", (), 1, 1, (), 2, id="rejected"),
-        pytest.param("accept", (), 1, 0, (), 2, id="accepted"),
-        pytest.param(
-            "reject",
-            (AgentOutcome(completion="failed"),),
-            2,
-            1,
-            ("--abandon-incomplete-cycle",),
-            3,
-            id="abandoned continuation",
-        ),
-    ],
-)
-def test_prepare_after_a_finished_or_abandoned_cycle_plans_anew_in_the_same_sessions(
-    monkeypatch: pytest.MonkeyPatch,
-    root_dir: Path,
-    working_dir: Path,
-    capfd: pytest.CaptureFixture[str],
-    verdict: str,
-    trailing_outcomes: tuple[AgentOutcome, ...],
-    first_max_cycles: int,
-    first_status: int,
-    prepare_arguments: tuple[str, ...],
-    new_cycle_number: int,
-) -> None:
-    """Plan from only the new brief after a finished or abandoned cycle, reusing both sessions.
-
-    Relevant call order:
-    test
-    -> ExternalAgents (substituted for spawn_process: replay the first cycle and,
-       for an abandoned continuation, fail its second implementation)
-    -> main with the arranged budget (real: pin configuration and leave the
-       arranged history)
-    -> main prepare with the arranged arguments (real: allocate the next cycle and
-       clear feedback_cycle)
-    -> main with a bare rerun (real: plan from the new brief in the same sessions).
-    """
-    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
-    topic_dir = create_prepared_topic(root_dir)
-    capfd.readouterr()
-    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1)
-    agents = ExternalAgents(monkeypatch, topic_dir)
-    queue_successful_cycle(agents, cycle_01_dir, verdict=verdict)
-    agents.queue(*trailing_outcomes)
-
-    status = runner.main(build_run_arguments(working_dir, max_cycles=first_max_cycles))
-
-    assert status == first_status
-    capfd.readouterr()
-    finished_topic = runner.load_topic(topic_dir)
-    earlier_cycle_dirs = [
-        runner.derive_cycle_dir(topic_dir, number) for number in range(1, finished_topic.current_cycle + 1)
-    ]
-    earlier_snapshots = {cycle_dir: snapshot_files(cycle_dir) for cycle_dir in earlier_cycle_dirs}
-
-    assert runner.main(["prepare", "--topic", "widget", *prepare_arguments]) == 0
-    capfd.readouterr()
-
-    for cycle_dir, snapshot in earlier_snapshots.items():
-        assert snapshot_files(cycle_dir) == snapshot
-    prepared_topic = runner.load_topic(topic_dir)
-    new_cycle_dir = runner.derive_cycle_dir(topic_dir, new_cycle_number)
-    second_specifications_path = new_cycle_dir / runner.SPECIFICATIONS_FILENAME
-    assert prepared_topic.current_cycle == new_cycle_number
-    assert prepared_topic.specifications_cycle == new_cycle_number
-    assert prepared_topic.feedback_cycle is None
-    assert prepared_topic.planner.session_id == finished_topic.planner.session_id
-    assert prepared_topic.implementor.session_id == finished_topic.implementor.session_id
-    second_specifications_path.write_text("# The new brief\n")
-    queue_successful_cycle(agents, new_cycle_dir)
-
-    second_status = runner.main(["run", "--topic", "widget"])
-
-    assert second_status == 0
-    assert agents.turns()[-3:] == ["plan", "implement", "review"]
-    plan_request = find_request_with_turn(agents, "plan", cycle=new_cycle_number)
-    implement_request = find_request_with_turn(agents, "implement", cycle=new_cycle_number)
-    review_request = find_request_with_turn(agents, "review", cycle=new_cycle_number)
-    assert plan_request.handoff["read_paths"] == {"specifications_path": str(second_specifications_path)}
-    assert implement_request.handoff["read_paths"] == {
-        "implementor_prompt_path": str(new_cycle_dir / runner.IMPLEMENTOR_PROMPT_FILENAME)
-    }
-    assert review_request.handoff["read_paths"] == {"specifications_path": str(second_specifications_path)}
-    assert read_option_value(plan_request.command, "--resume") == finished_topic.planner.session_id
-    assert read_option_value(implement_request.command, "--resume") == finished_topic.implementor.session_id
-
-
-def test_prepared_cycle_without_a_brief_refuses_before_spawning(
+def test_complete_topic_refuses_even_after_the_brief_is_edited(
     monkeypatch: pytest.MonkeyPatch,
     root_dir: Path,
     working_dir: Path,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """Report the missing brief of a prepared cycle and launch nothing.
+    """Editing the root brief never reopens a completed topic.
 
     Relevant call order:
     test
-    -> ExternalAgents (substituted for spawn_process: replay an accepting cycle)
-    -> main (real: pin configuration and run the first cycle)
-    -> main prepare (real: allocate cycle-02 without a brief)
-    -> main with a bare rerun (real) -> check_turn_inputs (real: missing brief).
+    -> ExternalAgents (substituted for spawn_process: replay a completing cycle)
+    -> main (real: pin configuration and run the first task)
+    -> main with a bare rerun after editing the brief (real: refuse, launch nothing).
     """
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
     queue_successful_cycle(agents, cycle_dir)
     assert runner.main(build_run_arguments(working_dir)) == 0
     capfd.readouterr()
-    assert runner.main(["prepare", "--topic", "widget"]) == 0
-    capfd.readouterr()
+    (topic_dir / runner.SPECIFICATIONS_FILENAME).write_text("# A new brief\n")
 
     status = runner.main(["run", "--topic", "widget"])
 
     stderr = capfd.readouterr().err
-    second_cycle_dir = runner.derive_cycle_dir(topic_dir, 2)
     assert status == 1
-    assert str(second_cycle_dir / runner.SPECIFICATIONS_FILENAME) in stderr
+    assert "already complete" in stderr
+    assert str(cycle_dir / runner.PLANNER_FEEDBACK_FILENAME) in stderr
     assert agents.turns() == ["plan", "implement", "review"]
-    assert sorted(path.name for path in topic_dir.glob("cycle-*")) == [
-        "cycle-01",
-        "cycle-02",
-    ]
+    assert runner.load_topic(topic_dir).next_turn == "complete"
+
+
 
 
 def test_run_and_prepare_refuse_while_the_topic_lock_is_held(
@@ -4812,7 +4906,7 @@ def test_run_and_prepare_refuse_while_the_topic_lock_is_held(
     monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
     topic_dir = create_prepared_topic(root_dir)
     capfd.readouterr()
-    cycle_dir = runner.derive_cycle_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
     agents = ExternalAgents(monkeypatch, topic_dir)
 
     with runner.lock_topic(topic_dir):
@@ -4837,6 +4931,7 @@ def test_run_and_prepare_refuse_while_the_topic_lock_is_held(
         ["run"],
         ["unknown"],
         ["prepare", "--topic"],
+        ["prepare", "--topic", "widget", "--abandon-incomplete-cycle"],
         ["run", "--topic", "widget", "--unknown"],
     ],
 )
@@ -4884,41 +4979,44 @@ def test_deeply_nested_json_is_rejected_cleanly(tmp_path: Path) -> None:
     verdict_path = tmp_path / "verdict.json"
     verdict_path.write_bytes(nested)
     with pytest.raises(runner.RunnerError, match=str(verdict_path)):
-        runner.read_verdict(verdict_path)
+        runner.read_verdict(verdict_path, ("accept",))
 
 
-def test_prepare_new_brief_ignores_unreadable_terminal_cycle(
+def test_prepare_refuses_a_pinned_topic_without_scanning_its_task_directory(
     invoke_prepare: Callable[..., subprocess.CompletedProcess[str]],
     root_dir: Path,
 ) -> None:
-    """Preparing a new brief from a terminal cycle must not scan that cycle directory."""
+    """Refusing a pinned topic reads only the manifest, never the task directory."""
     topic_dir = root_dir / ".cycles" / "widget"
     topic_dir.mkdir(parents=True)
     working_dir = root_dir / "work tree"
     working_dir.mkdir()
-    cycle_one_dir = topic_dir / "cycle-01"
-    cycle_one_dir.mkdir()
+    task_one_dir = topic_dir / "task-01"
+    task_one_dir.mkdir()
     runner.save_topic(
         topic_dir,
         runner.Topic(
             topic="widget",
+            current_task=1,
             current_cycle=1,
-            next_turn="accepted",
-            specifications_cycle=1,
+            next_turn="complete",
             implementation_attempt=1,
             working_dir=working_dir,
             planner=runner.Role("claude", "model-r", session_id="rev-1"),
             implementor=runner.Role("codex", "model-i", session_id="imp-1"),
         ),
     )
-    original_mode = cycle_one_dir.stat().st_mode
-    cycle_one_dir.chmod(0)
+    original_mode = task_one_dir.stat().st_mode
+    task_one_dir.chmod(0)
     try:
         result = invoke_prepare("widget")
-        assert result.returncode == 0
-        assert Path(result.stdout.strip()) == topic_dir / "cycle-02"
+        assert result.returncode == 1
+        assert "already started" in result.stderr
+        assert result.stdout == ""
     finally:
-        cycle_one_dir.chmod(original_mode)
+        task_one_dir.chmod(original_mode)
+
+
 
 
 def test_installed_skill_link_runs_its_companion(root_dir: Path) -> None:
@@ -4962,4 +5060,1740 @@ def test_installed_skill_link_runs_its_companion(root_dir: Path) -> None:
     assert prepare_help.returncode == 0
     assert run_help.returncode == 0
     assert prepared.returncode == 0
-    assert Path(prepared.stdout.strip()) == (root_dir / ".cycles" / "widget-fix" / "cycle-01")
+    assert Path(prepared.stdout.strip()) == (root_dir / ".cycles" / "widget-fix")
+
+
+def test_two_task_flow_replans_with_history_and_completes_only_at_the_end(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Reject and accept within task 01, then replan task 02 and reject then complete.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay every arranged turn
+       through the real cat)
+    -> main with both Claude roles and a budget of three (real: pin, run task 01
+       through two rejections and an acceptance, plan task 02, reject once and
+       complete).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    task_one_dir = runner.derive_task_dir(topic_dir, 1)
+    task_two_dir = runner.derive_task_dir(topic_dir, 2)
+    queue_plan(agents, task_one_dir, proposal="# Plan v1\n", assignment="Validate the widget.\n")
+    queue_implementation(agents, runner.derive_cycle_dir(topic_dir, 1, 1))
+    queue_review(agents, runner.derive_cycle_dir(topic_dir, 1, 1), "reject", "Fix validation.\n")
+    queue_implementation(agents, runner.derive_cycle_dir(topic_dir, 1, 2))
+    queue_review(agents, runner.derive_cycle_dir(topic_dir, 1, 2), "reject", "Still failing.\n")
+    queue_implementation(agents, runner.derive_cycle_dir(topic_dir, 1, 3))
+    queue_review(
+        agents, runner.derive_cycle_dir(topic_dir, 1, 3), "accept", "Validation passes.\n"
+    )
+    queue_plan(agents, task_two_dir, proposal="# Plan v2\n", assignment="Add reporting.\n")
+    queue_implementation(agents, runner.derive_cycle_dir(topic_dir, 2, 1))
+    queue_review(agents, runner.derive_cycle_dir(topic_dir, 2, 1), "reject", "Fix reporting.\n")
+    queue_implementation(agents, runner.derive_cycle_dir(topic_dir, 2, 2))
+    queue_review(
+        agents, runner.derive_cycle_dir(topic_dir, 2, 2), "complete", "Topic-wide handback.\n"
+    )
+
+    status = runner.main(build_run_arguments(working_dir, max_cycles=3))
+
+    stderr = capfd.readouterr().err
+    assert status == 0
+    assert agents.turns() == [
+        "plan", "implement", "review",
+        "implement", "review",
+        "implement", "review",
+        "plan",
+        "implement", "review",
+        "implement", "review",
+    ]
+    planner_requests = [
+        request for request in agents.requests
+        if request.handoff is not None and request.handoff["turn"] in ("plan", "review")
+    ]
+    planner_session_id = read_option_value(planner_requests[0].command, "--session-id")
+    assert all(
+        read_option_value(request.command, "--resume") == planner_session_id
+        for request in planner_requests[1:]
+    )
+    task_one_implements = find_requests_with_turn(agents, "implement", task=1)
+    task_two_implements = find_requests_with_turn(agents, "implement", task=2)
+    task_one_session_id = read_option_value(task_one_implements[0].command, "--session-id")
+    assert all(
+        read_option_value(request.command, "--resume") == task_one_session_id
+        for request in task_one_implements[1:]
+    )
+    assert read_option_value(task_two_implements[0].command, "--session-id") != task_one_session_id
+    assert all("SPECIFICATIONS" not in request.command[-1] for request in task_one_implements + task_two_implements)
+
+    second_plan = find_request_with_turn(agents, "plan", task=2)
+    assert list(second_plan.handoff["read_paths"]) == [
+        "specifications_path",
+        "plan_path",
+        "previous_acceptance_path",
+        "previous_implementation_01_path",
+        "previous_implementation_02_path",
+        "previous_implementation_03_path",
+    ]
+    assert second_plan.handoff["read_paths"]["previous_acceptance_path"] == str(
+        runner.derive_cycle_dir(topic_dir, 1, 3) / runner.PLANNER_FEEDBACK_FILENAME
+    )
+    assert second_plan.handoff["read_paths"]["previous_implementation_02_path"] == str(
+        runner.derive_cycle_dir(topic_dir, 1, 2) / runner.IMPLEMENTOR_FEEDBACK_FILENAME
+    )
+    correction = find_request_with_turn(agents, "implement", cycle=2, task=2)
+    assert correction.handoff["read_paths"] == {
+        "implementor_prompt_path": str(task_two_dir / runner.IMPLEMENTOR_PROMPT_FILENAME),
+        "rejection_01_path": str(
+            runner.derive_cycle_dir(topic_dir, 2, 1) / runner.PLANNER_FEEDBACK_FILENAME
+        ),
+    }
+    assert (topic_dir / runner.PLAN_FILENAME).read_text() == "# Plan v2\n"
+    final_topic = runner.load_topic(topic_dir)
+    assert (
+        final_topic.current_task,
+        final_topic.current_cycle,
+        final_topic.previous_task_final_cycle,
+        final_topic.next_turn,
+    ) == (2, 2, 3, "complete")
+    assert not runner.derive_task_dir(topic_dir, 3).exists()
+    final_feedback_path = runner.derive_cycle_dir(topic_dir, 2, 2) / runner.PLANNER_FEEDBACK_FILENAME
+    assert stderr.splitlines()[-1] == (
+        f"complete: topic widget task 02 cycle 02 feedback {final_feedback_path}"
+    )
+
+
+def test_blocked_review_acknowledgement_reassesses_the_same_implementation(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Pause on a blocked review, archive it once and resume the same implementation.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay plan, implementation
+       and a blocked review, then a natively failed reassessment and a completing
+       bare retry, all through the real cat)
+    -> main (real: pin and stop at the blocker; refuse a bare rerun; acknowledge
+       with --resume-blocked; retry bare).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(agents, task_dir)
+    queue_implementation(agents, cycle_dir)
+    queue_review(agents, cycle_dir, "blocked", "Waiting for credentials.\n")
+
+    first_status = runner.main(build_run_arguments(working_dir))
+
+    first_stderr = capfd.readouterr().err
+    feedback_path = cycle_dir / runner.PLANNER_FEEDBACK_FILENAME
+    assert first_status == 1
+    assert first_stderr.splitlines()[-1] == (
+        f"blocked: topic widget task 01 cycle 01 feedback {feedback_path}"
+    )
+    blocked_topic = runner.load_topic(topic_dir)
+    assert (blocked_topic.next_turn, blocked_topic.implementation_attempt, blocked_topic.blocker_attempt) == (
+        "blocked", 1, 1,
+    )
+    archive_dir = cycle_dir / "blocked-01"
+    assert not archive_dir.exists()
+
+    bare_status = runner.main(["run", "--topic", "widget"])
+
+    assert bare_status == 1
+    assert f"blocked: topic widget task 01 cycle 01 feedback {feedback_path}" in capfd.readouterr().err
+    assert agents.turns() == ["plan", "implement", "review"]
+
+    agents.queue(
+        AgentOutcome(
+            completion="failed",
+            writes=(
+                (feedback_path, "Still waiting.\n"),
+                (cycle_dir / runner.VERDICT_FILENAME, '{"verdict": "blocked"}'),
+            ),
+        )
+    )
+    resume_status = runner.main(["run", "--topic", "widget", "--resume-blocked"])
+
+    assert resume_status == 1
+    capfd.readouterr()
+    resumed_topic = runner.load_topic(topic_dir)
+    assert (resumed_topic.next_turn, resumed_topic.implementation_attempt, resumed_topic.blocker_attempt) == (
+        "review", 1, 1,
+    )
+    archive_feedback_bytes = (archive_dir / runner.PLANNER_FEEDBACK_FILENAME).read_bytes()
+    archive_verdict_bytes = (archive_dir / runner.VERDICT_FILENAME).read_bytes()
+    assert archive_feedback_bytes == b"Waiting for credentials.\n"
+    assert archive_verdict_bytes == b'{"verdict": "blocked"}'
+
+    queue_review(agents, cycle_dir, "complete")
+    retry_status = runner.main(["run", "--topic", "widget"])
+
+    assert retry_status == 0
+    capfd.readouterr()
+    assert agents.turns() == ["plan", "implement", "review", "review", "review"]
+    reassessments = find_requests_with_turn(agents, "review")
+    assert [request.handoff["read_paths"]["previous_blocker_path"] for request in reassessments[1:]] == [
+        str(archive_dir / runner.PLANNER_FEEDBACK_FILENAME)
+    ] * 2
+    assert all(
+        "Read previous_blocker_path. The operator has authorised reassessment" in request.command[-1]
+        for request in reassessments[1:]
+    )
+    assert (archive_dir / runner.PLANNER_FEEDBACK_FILENAME).read_bytes() == archive_feedback_bytes
+    assert (archive_dir / runner.VERDICT_FILENAME).read_bytes() == archive_verdict_bytes
+    assert not runner.derive_cycle_dir(topic_dir, 1, 2).exists()
+    final_topic = runner.load_topic(topic_dir)
+    assert (final_topic.next_turn, final_topic.blocker_attempt, final_topic.current_cycle) == (
+        "complete", None, 1,
+    )
+
+
+def test_blocked_first_plan_archives_without_a_cycle_and_reassesses(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Block the first plan with no assignment, then reassess it after acknowledgement.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a blocked plan, then a
+       ready plan, implementation and completing review through the real cat)
+    -> main (real: pin and stop at the blocker; refuse a bare rerun; acknowledge
+       with --resume-blocked).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(
+        agents, task_dir, verdict="blocked", proposal=None, assignment=None,
+        feedback="Need the access token.\n",
+    )
+
+    first_status = runner.main(build_run_arguments(working_dir))
+
+    first_stderr = capfd.readouterr().err
+    feedback_path = task_dir / runner.PLANNER_FEEDBACK_FILENAME
+    assert first_status == 1
+    assert first_stderr.splitlines()[-1] == (
+        f"blocked: topic widget task 01 plan feedback {feedback_path}"
+    )
+    blocked_topic = runner.load_topic(topic_dir)
+    assert (blocked_topic.next_turn, blocked_topic.implementation_attempt, blocked_topic.blocker_attempt) == (
+        "blocked", None, 1,
+    )
+    assert not cycle_dir.exists()
+    assert not (topic_dir / runner.PLAN_FILENAME).exists()
+    assert not (task_dir / runner.IMPLEMENTOR_PROMPT_FILENAME).exists()
+    assert not (task_dir / runner.PROPOSED_PLAN_FILENAME).exists()
+
+    bare_status = runner.main(["run", "--topic", "widget"])
+
+    assert bare_status == 1
+    assert f"blocked: topic widget task 01 plan feedback {feedback_path}" in capfd.readouterr().err
+    assert agents.turns() == ["plan"]
+
+    queue_plan(agents, task_dir)
+    queue_implementation(agents, cycle_dir)
+    queue_review(agents, cycle_dir, "complete")
+    resume_status = runner.main(["run", "--topic", "widget", "--resume-blocked"])
+
+    assert resume_status == 0
+    capfd.readouterr()
+    assert agents.turns() == ["plan", "plan", "implement", "review"]
+    archive_dir = task_dir / "blocked-01"
+    assert (archive_dir / runner.PLANNER_FEEDBACK_FILENAME).read_bytes() == b"Need the access token.\n"
+    second_plan = find_requests_with_turn(agents, "plan")[1]
+    assert second_plan.handoff["read_paths"]["previous_blocker_path"] == str(
+        archive_dir / runner.PLANNER_FEEDBACK_FILENAME
+    )
+    assert "Read previous_blocker_path." in second_plan.command[-1]
+    final_topic = runner.load_topic(topic_dir)
+    assert (final_topic.next_turn, final_topic.blocker_attempt) == ("complete", None)
+
+
+def test_resume_blocked_flag_is_rejected_before_pinning_and_on_pending_topics(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Reject --resume-blocked outside the blocked state without changing anything.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched for
+       either refusal, then replay a plan and a failed implementation)
+    -> main with --resume-blocked on an unconfigured topic (real: refuse before
+       pinning)
+    -> main with the full first-use arguments (real: fail the first implementation)
+    -> main with --resume-blocked on the pending topic (real: refuse, launch nothing).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+
+    unstarted_status = runner.main(build_run_arguments(working_dir, resume_blocked=True))
+
+    assert unstarted_status == 1
+    assert "omit --resume-blocked" in capfd.readouterr().err
+    assert runner.load_topic(topic_dir).working_dir is None
+    assert agents.requests == []
+
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    queue_plan(agents, task_dir)
+    agents.queue(AgentOutcome(completion="failed"))
+    assert runner.main(build_run_arguments(working_dir)) == 1
+    capfd.readouterr()
+    pending_topic = runner.load_topic(topic_dir)
+    assert pending_topic.next_turn == "implement"
+
+    pending_status = runner.main(["run", "--topic", "widget", "--resume-blocked"])
+
+    assert pending_status == 1
+    assert "omit --resume-blocked" in capfd.readouterr().err
+    assert runner.load_topic(topic_dir) == pending_topic
+    assert agents.turns() == ["plan", "implement"]
+
+
+def test_ready_checkpoint_publishes_the_plan_without_another_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Replay publication from a saved ready checkpoint and launch implementation only.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay implementation and a
+       completing review through the real cat)
+    -> main with a bare run (real: publish the confirmed proposal, save implement
+       and dispatch it without another planner call).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    runner.save_topic(
+        topic_dir,
+        runner.Topic(
+            topic="widget",
+            current_task=1,
+            current_cycle=1,
+            next_turn="ready",
+            working_dir=working_dir,
+            planner=runner.Role("claude", "model-r", session_id="rev-1"),
+            implementor=runner.Role("claude", "model-i"),
+        ),
+    )
+    task_dir.mkdir()
+    (task_dir / runner.IMPLEMENTOR_PROMPT_FILENAME).write_text("Implement it.\n")
+    (task_dir / runner.PROPOSED_PLAN_FILENAME).write_text("# Recovered plan\n")
+    (topic_dir / runner.PLAN_FILENAME).write_text("# Old plan\n")
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_successful_continuation(agents, cycle_dir)
+
+    status = runner.main(["run", "--topic", "widget"])
+
+    assert status == 0
+    assert agents.turns() == ["implement", "review"]
+    assert (topic_dir / runner.PLAN_FILENAME).read_text() == "# Recovered plan\n"
+    assert list(task_dir.glob("plan-*")) == []
+
+
+def test_first_ready_requires_its_proposal_even_with_a_stray_published_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Refuse a first ready checkpoint that has no proposal of its own.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> main with a bare run (real: validate the candidate and refuse before
+       publishing or dispatching).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    runner.save_topic(
+        topic_dir,
+        runner.Topic(
+            topic="widget",
+            current_task=1,
+            current_cycle=1,
+            next_turn="ready",
+            working_dir=working_dir,
+            planner=runner.Role("claude", "model-r", session_id="rev-1"),
+            implementor=runner.Role("claude", "model-i"),
+        ),
+    )
+    task_dir.mkdir()
+    (task_dir / runner.IMPLEMENTOR_PROMPT_FILENAME).write_text("Implement it.\n")
+    (topic_dir / runner.PLAN_FILENAME).write_text("# Stray plan\n")
+    agents = ExternalAgents(monkeypatch, topic_dir)
+
+    status = runner.main(["run", "--topic", "widget"])
+
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert str(task_dir / runner.PROPOSED_PLAN_FILENAME) in stderr
+    assert (topic_dir / runner.PLAN_FILENAME).read_text() == "# Stray plan\n"
+    assert agents.requests == []
+    assert runner.load_topic(topic_dir).next_turn == "ready"
+
+
+def test_later_ready_without_a_proposal_leaves_the_published_plan_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Leave PLAN.md untouched when a later task legitimately omits its proposal.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay implementation and a
+       completing review through the real cat)
+    -> main with a bare run (real: keep the existing plan and dispatch task 02).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_two_dir = runner.derive_task_dir(topic_dir, 2)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 2, 1)
+    runner.save_topic(
+        topic_dir,
+        runner.Topic(
+            topic="widget",
+            current_task=2,
+            current_cycle=1,
+            next_turn="ready",
+            previous_task_final_cycle=2,
+            working_dir=working_dir,
+            planner=runner.Role("claude", "model-r", session_id="rev-1"),
+            implementor=runner.Role("claude", "model-i"),
+        ),
+    )
+    task_two_dir.mkdir()
+    (task_two_dir / runner.IMPLEMENTOR_PROMPT_FILENAME).write_text("Implement it.\n")
+    (topic_dir / runner.PLAN_FILENAME).write_text("# Existing plan\n")
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_successful_continuation(agents, cycle_dir)
+
+    status = runner.main(["run", "--topic", "widget"])
+
+    assert status == 0
+    assert agents.turns() == ["implement", "review"]
+    assert (topic_dir / runner.PLAN_FILENAME).read_text() == "# Existing plan\n"
+    final_topic = runner.load_topic(topic_dir)
+    assert (final_topic.current_task, final_topic.next_turn) == (2, "complete")
+
+
+def test_brief_edit_during_a_pending_correction_reaches_review_not_implementation(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Show a revised root brief to review while implementation keeps its assignment.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay plan, implementation
+       and a rejection, then the correction implementation and completing review)
+    -> main with a budget of one (real: stop at the confirmed rejection)
+    -> main with a bare rerun after editing the brief (real: implement from the
+       assignment and rejection only; review against the revised brief).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_01_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    cycle_02_dir = runner.derive_cycle_dir(topic_dir, 1, 2)
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(agents, task_dir)
+    queue_implementation(agents, cycle_01_dir)
+    queue_review(agents, cycle_01_dir, "reject", "Fix it.\n")
+    assert runner.main(build_run_arguments(working_dir, max_cycles=1)) == 1
+    capfd.readouterr()
+    assert runner.load_topic(topic_dir).next_turn == "rejected"
+    (topic_dir / runner.SPECIFICATIONS_FILENAME).write_text("# Revised brief\n")
+
+    queue_implementation(agents, cycle_02_dir)
+    queue_review(agents, cycle_02_dir, "complete")
+    status = runner.main(["run", "--topic", "widget"])
+
+    assert status == 0
+    correction = find_request_with_turn(agents, "implement", cycle=2)
+    assert "specifications_path" not in correction.handoff["read_paths"]
+    assert str(topic_dir / runner.SPECIFICATIONS_FILENAME) not in correction.command[-1]
+    review = find_request_with_turn(agents, "review", cycle=2)
+    assert review.handoff["read_paths"]["specifications_path"] == str(
+        topic_dir / runner.SPECIFICATIONS_FILENAME
+    )
+    assert f"specifications_path: {topic_dir / runner.SPECIFICATIONS_FILENAME}" in review.command[-1]
+
+
+def test_implementation_without_a_report_cannot_advance_to_review(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Require a non-blank implementation report even for a successful native reply.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a successful implement
+       turn that writes no report through the real cat)
+    -> execute_turn (real: behaviour under test)
+    -> run_session (real) -> require a non-blank report (real: reject the turn).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    write_cycle_files(task_dir, "IMPLEMENTOR_PROMPT.md")
+    arrange_turn_topic(topic_dir, working_dir, "implement")
+    queue_implementation(agents, cycle_dir, report=None)
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
+
+    assert str(cycle_dir / runner.IMPLEMENTOR_FEEDBACK_FILENAME) in str(raised.value)
+    assert runner.load_topic(topic_dir).next_turn == "implement"
+
+
+def test_manifest_rejects_stale_and_impossible_session_counters(
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Reject manifests whose session IDs and counters contradict the progress."""
+    base_topic = runner.Topic(
+        topic="widget",
+        current_task=1,
+        current_cycle=1,
+        next_turn="review",
+        implementation_attempt=3,
+        working_dir=working_dir,
+        planner=runner.Role("claude", "model-r", session_id="rev-1"),
+        implementor=runner.Role("claude", "model-i", session_id="imp-1"),
+    )
+    runner.save_topic(topic_dir, base_topic)
+    manifest_path = runner.derive_manifest_path(topic_dir)
+    original_bytes = manifest_path.read_bytes()
+    mutations: list[dict[str, object]] = []
+    plan_with_attempt = json.loads(original_bytes)
+    plan_with_attempt.update({"next_turn": "plan", "implementation_attempt": 1})
+    mutations.append(plan_with_attempt)
+    plan_with_stale_implementor = json.loads(original_bytes)
+    plan_with_stale_implementor.update({"next_turn": "plan", "implementation_attempt": None})
+    mutations.append(plan_with_stale_implementor)
+    missing_previous_pointer = json.loads(original_bytes)
+    missing_previous_pointer.update({"current_task": 2, "previous_task_final_cycle": None})
+    mutations.append(missing_previous_pointer)
+    ready_with_blocker = json.loads(original_bytes)
+    ready_with_blocker.update(
+        {"next_turn": "ready", "implementation_attempt": None, "blocker_attempt": 1}
+    )
+    mutations.append(ready_with_blocker)
+
+    for mutated_raw in mutations:
+        manifest_path.write_bytes(original_bytes)
+        manifest_path.write_text(json.dumps(mutated_raw) + "\n")
+        mutated_bytes = manifest_path.read_bytes()
+        with pytest.raises(runner.RunnerError, match="topic.json"):
+            runner.load_topic(topic_dir)
+        assert manifest_path.read_bytes() == mutated_bytes
+    manifest_path.write_bytes(original_bytes)
+    assert runner.load_topic(topic_dir) == base_topic
+
+
+def test_conflicting_blocker_archive_refuses_acknowledgement_without_overwriting(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Refuse acknowledgement when the archive disagrees with the canonical blocker.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay plan, implementation
+       and a blocked review through the real cat, then prove nothing more launches)
+    -> main (real: stop at the blocker)
+    -> main with --resume-blocked (real: refuse the conflicting archive before saving).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = runner.derive_task_dir(topic_dir, 1)
+    cycle_dir = runner.derive_cycle_dir(topic_dir, 1, 1)
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(agents, task_dir)
+    queue_implementation(agents, cycle_dir)
+    queue_review(agents, cycle_dir, "blocked", "Waiting for credentials.\n")
+    assert runner.main(build_run_arguments(working_dir)) == 1
+    capfd.readouterr()
+    blocked_topic = runner.load_topic(topic_dir)
+    archive_dir = cycle_dir / "blocked-01"
+    archive_dir.mkdir()
+    (archive_dir / runner.PLANNER_FEEDBACK_FILENAME).write_text("Different explanation.\n")
+    (archive_dir / runner.VERDICT_FILENAME).write_text('{"verdict": "blocked"}')
+
+    status = runner.main(["run", "--topic", "widget", "--resume-blocked"])
+
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert str(archive_dir) in stderr
+    assert (archive_dir / runner.PLANNER_FEEDBACK_FILENAME).read_text() == "Different explanation.\n"
+    assert runner.load_topic(topic_dir) == blocked_topic
+    assert agents.turns() == ["plan", "implement", "review"]
+
+
+def assert_prompt_matches_handoff(request: AgentRequest) -> None:
+    """Check the delivered worker prompt against its declared contract paths."""
+    handoff = request.handoff
+    assert handoff is not None
+    prompt = request.command[-1]
+    assert ".handoff.json" not in prompt
+    lines = prompt.splitlines()
+    assert lines[0] == (
+        f"Task {handoff['task']:02d}, cycle {handoff['cycle']:02d}, turn {handoff['turn']}. "
+        f"Working directory: {handoff['working_dir']}"
+    )
+
+    def read_section(title: str) -> list[str]:
+        start = lines.index(title) + 1
+        section: list[str] = []
+        for line in lines[start:]:
+            if not line.strip():
+                break
+            section.append(line)
+        return section
+
+    assert read_section("Required inputs:") == [
+        f"{name}: {path}" for name, path in handoff["read_paths"].items()
+    ]
+    assert read_section("Permitted outputs:") == [
+        f"{name}: {path}" for name, path in handoff["write_paths"].items()
+    ]
+
+
+def test_second_block_reuses_interrupted_archive_then_archives_under_new_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Reuse an identical archive from an interrupted acknowledgement, then block again.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay plan, implementation
+       and two blocked reviews, then a completing reassessment, through the real cat)
+    -> main (real: stop at the first blocker)
+    -> test publishes an identical archive directly (simulating an acknowledgement
+       interrupted after archiving but before saving)
+    -> main --resume-blocked (real: reuse the archive and block again)
+    -> main --resume-blocked (real: archive under the new attempt and complete).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = topic_dir / "task-01"
+    cycle_dir = task_dir / "cycle-01"
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(agents, task_dir)
+    queue_implementation(agents, cycle_dir)
+    queue_review(agents, cycle_dir, "blocked", "First blocker.\n")
+    assert runner.main(build_run_arguments(working_dir)) == 1
+    capfd.readouterr()
+    canonical_feedback_path = cycle_dir / "PLANNER_FEEDBACK.md"
+    canonical_verdict_path = cycle_dir / "verdict.json"
+    archive_dir = cycle_dir / "blocked-01"
+    archive_dir.mkdir()
+    (archive_dir / "PLANNER_FEEDBACK.md").write_bytes(canonical_feedback_path.read_bytes())
+    (archive_dir / "verdict.json").write_bytes(canonical_verdict_path.read_bytes())
+    first_archive_feedback = (archive_dir / "PLANNER_FEEDBACK.md").read_bytes()
+    first_archive_verdict = (archive_dir / "verdict.json").read_bytes()
+    assert runner.load_topic(topic_dir).next_turn == "blocked"
+
+    queue_review(agents, cycle_dir, "blocked", "Still blocked.\n")
+    second_block_status = runner.main(["run", "--topic", "widget", "--resume-blocked"])
+
+    second_stderr = capfd.readouterr().err
+    assert second_block_status == 1
+    assert second_stderr.splitlines()[-1] == (
+        f"blocked: topic widget task 01 cycle 01 feedback {canonical_feedback_path}"
+    )
+    second_blocked_topic = runner.load_topic(topic_dir)
+    assert (
+        second_blocked_topic.next_turn,
+        second_blocked_topic.implementation_attempt,
+        second_blocked_topic.blocker_attempt,
+    ) == ("blocked", 1, 2)
+    assert (archive_dir / "PLANNER_FEEDBACK.md").read_bytes() == first_archive_feedback
+    assert (archive_dir / "verdict.json").read_bytes() == first_archive_verdict
+
+    bare_status = runner.main(["run", "--topic", "widget"])
+
+    assert bare_status == 1
+    capfd.readouterr()
+    assert agents.turns() == ["plan", "implement", "review", "review"]
+
+    queue_review(agents, cycle_dir, "complete")
+    final_status = runner.main(["run", "--topic", "widget", "--resume-blocked"])
+
+    assert final_status == 0
+    capfd.readouterr()
+    assert agents.turns() == ["plan", "implement", "review", "review", "review"]
+    second_archive_dir = cycle_dir / "blocked-02"
+    assert (second_archive_dir / "PLANNER_FEEDBACK.md").read_bytes() == b"Still blocked.\n"
+    assert (second_archive_dir / "verdict.json").read_bytes() == b'{"verdict": "blocked"}'
+    assert (archive_dir / "PLANNER_FEEDBACK.md").read_bytes() == first_archive_feedback
+    assert not (task_dir / "cycle-02").exists()
+    final_topic = runner.load_topic(topic_dir)
+    assert (final_topic.next_turn, final_topic.blocker_attempt) == ("complete", None)
+
+
+def arrange_task_two_plan(topic_dir: Path, working_dir: Path) -> Path:
+    """Arrange a pending task 02 plan with a published plan and task 01 reports."""
+    published_plan_path = topic_dir / "PLAN.md"
+    published_plan_path.write_text("# Published plan\n")
+    task_one_cycle_dir = topic_dir / "task-01" / "cycle-01"
+    task_one_cycle_dir.mkdir(parents=True)
+    (task_one_cycle_dir / "PLANNER_FEEDBACK.md").write_text("Accepted.\n")
+    (task_one_cycle_dir / "IMPLEMENTOR_FEEDBACK.md").write_text("Implemented.\n")
+    (topic_dir / "task-02").mkdir()
+    runner.save_topic(
+        topic_dir,
+        runner.Topic(
+            topic="widget",
+            current_task=2,
+            current_cycle=1,
+            next_turn="plan",
+            previous_task_final_cycle=1,
+            working_dir=working_dir,
+            planner=runner.Role("claude", "model-r", session_id="rev-1"),
+            implementor=runner.Role("claude", "model-i"),
+        ),
+    )
+    return published_plan_path
+
+
+def test_blocked_plan_on_later_task_preserves_prior_plan_and_reports(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Block a task 02 plan without touching the published plan or task 01 reports.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a blocked task 02
+       plan, then a ready plan, implementation and completing review)
+    -> main with a bare run (real: stop at the planning blocker)
+    -> main --resume-blocked (real: reassess with task 01 history in the contract).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    published_plan_path = arrange_task_two_plan(topic_dir, working_dir)
+    task_two_dir = topic_dir / "task-02"
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(
+        agents, task_two_dir, verdict="blocked", proposal=None, assignment=None,
+        feedback="Missing credential.\n",
+    )
+
+    first_status = runner.main(["run", "--topic", "widget"])
+
+    first_stderr = capfd.readouterr().err
+    feedback_path = task_two_dir / "PLANNER_FEEDBACK.md"
+    assert first_status == 1
+    assert first_stderr.splitlines()[-1] == (
+        f"blocked: topic widget task 02 plan feedback {feedback_path}"
+    )
+    assert published_plan_path.read_text() == "# Published plan\n"
+    blocked_topic = runner.load_topic(topic_dir)
+    assert (
+        blocked_topic.current_task,
+        blocked_topic.next_turn,
+        blocked_topic.implementation_attempt,
+        blocked_topic.blocker_attempt,
+        blocked_topic.previous_task_final_cycle,
+    ) == (2, "blocked", None, 1, 1)
+
+    queue_plan(agents, task_two_dir, proposal="# Plan v2\n", assignment="Add reporting.\n")
+    queue_implementation(agents, task_two_dir / "cycle-01")
+    queue_review(agents, task_two_dir / "cycle-01", "complete")
+    resume_status = runner.main(["run", "--topic", "widget", "--resume-blocked"])
+
+    assert resume_status == 0
+    capfd.readouterr()
+    resumed_plan = find_requests_with_turn(agents, "plan", task=2)[1]
+    assert resumed_plan.handoff["read_paths"]["plan_path"] == str(published_plan_path)
+    assert resumed_plan.handoff["read_paths"]["previous_acceptance_path"] == str(
+        topic_dir / "task-01" / "cycle-01" / "PLANNER_FEEDBACK.md"
+    )
+    assert resumed_plan.handoff["read_paths"]["previous_implementation_01_path"] == str(
+        topic_dir / "task-01" / "cycle-01" / "IMPLEMENTOR_FEEDBACK.md"
+    )
+    assert resumed_plan.handoff["read_paths"]["previous_blocker_path"] == str(
+        task_two_dir / "blocked-01" / "PLANNER_FEEDBACK.md"
+    )
+    assert_prompt_matches_handoff(resumed_plan)
+    assert published_plan_path.read_text() == "# Plan v2\n"
+
+
+def test_missing_archived_feedback_prevents_spawn_and_output_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """Refuse a reassessment whose archived explanation is missing, before cleanup.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> execute_turn (real: behaviour under test)
+    -> check_turn_inputs (real: require the archived feedback before unlinking outputs).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    task_dir = topic_dir / "task-01"
+    cycle_dir = task_dir / "cycle-01"
+    write_cycle_files(topic_dir, "SPECIFICATIONS.md", "PLAN.md")
+    write_cycle_files(task_dir, "IMPLEMENTOR_PROMPT.md")
+    write_cycle_files(cycle_dir, "IMPLEMENTOR_FEEDBACK.md", "PLANNER_FEEDBACK.md", "verdict.json")
+    (cycle_dir / "implement-01.jsonl").write_bytes(IMPLEMENT_TRANSCRIPT)
+    (cycle_dir / "implement-01.stderr.txt").write_bytes(b"")
+    archive_dir = cycle_dir / "blocked-01"
+    archive_dir.mkdir()
+    (archive_dir / "verdict.json").write_text('{"verdict": "blocked"}')
+    stale_feedback_path = cycle_dir / "PLANNER_FEEDBACK.md"
+    stale_feedback_path.write_text("stale canonical\n")
+    arranged_topic = runner.Topic(
+        topic="widget",
+        current_task=1,
+        current_cycle=1,
+        next_turn="review",
+        implementation_attempt=1,
+        blocker_attempt=1,
+        working_dir=working_dir,
+        planner=runner.Role("claude", "model-r", session_id="rev-1"),
+        implementor=runner.Role("claude", "model-i", session_id="imp-1"),
+    )
+    runner.save_topic(topic_dir, arranged_topic)
+
+    with active_session() as session:
+        with pytest.raises(runner.RunnerError) as raised:
+            runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
+
+    assert str(archive_dir / "PLANNER_FEEDBACK.md") in str(raised.value)
+    assert agents.requests == []
+    assert stale_feedback_path.read_text() == "stale canonical\n"
+    assert (cycle_dir / "verdict.json").read_text() == '{"arranged": true}\n'
+    assert runner.load_topic(topic_dir) == arranged_topic
+
+
+def test_bare_retry_after_acknowledgement_does_not_need_canonical_blocker_files(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Retry a reassessment from the archive alone once acknowledgement is saved.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay plan, implementation
+       and a blocked review, then a natively failed reassessment and a completing
+       bare retry through the real cat)
+    -> main (real: stop at the blocker, then save the acknowledgement)
+    -> test deletes the canonical blocker files
+    -> main with a bare run (real: reassess from the archive and complete).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = topic_dir / "task-01"
+    cycle_dir = task_dir / "cycle-01"
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(agents, task_dir)
+    queue_implementation(agents, cycle_dir)
+    queue_review(agents, cycle_dir, "blocked", "Waiting.\n")
+    assert runner.main(build_run_arguments(working_dir)) == 1
+    capfd.readouterr()
+    agents.queue(AgentOutcome(completion="failed"))
+    assert runner.main(["run", "--topic", "widget", "--resume-blocked"]) == 1
+    capfd.readouterr()
+    assert runner.load_topic(topic_dir).next_turn == "review"
+    (cycle_dir / "PLANNER_FEEDBACK.md").unlink(missing_ok=True)
+    (cycle_dir / "verdict.json").unlink(missing_ok=True)
+
+    queue_review(agents, cycle_dir, "complete")
+    status = runner.main(["run", "--topic", "widget"])
+
+    assert status == 0
+    capfd.readouterr()
+    assert agents.turns() == ["plan", "implement", "review", "review", "review"]
+    assert (cycle_dir / "blocked-01" / "PLANNER_FEEDBACK.md").read_bytes() == b"Waiting.\n"
+
+
+def test_invalid_acknowledgement_attempts_do_not_consume_the_blocker(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Leave a blocked topic untouched when acknowledgement validation fails.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay plan, implementation
+       and a blocked review, then a completing reassessment through the real cat)
+    -> main (real: stop at the blocker)
+    -> main --resume-blocked with configuration options (real: refuse as pinned)
+    -> main --resume-blocked with the working directory moved away (real: refuse)
+    -> main --resume-blocked with the directory restored (real: acknowledge and complete).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = topic_dir / "task-01"
+    cycle_dir = task_dir / "cycle-01"
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(agents, task_dir)
+    queue_implementation(agents, cycle_dir)
+    queue_review(agents, cycle_dir, "blocked", "Waiting.\n")
+    assert runner.main(build_run_arguments(working_dir)) == 1
+    capfd.readouterr()
+    blocked_topic = runner.load_topic(topic_dir)
+    archive_dir = cycle_dir / "blocked-01"
+
+    pinned_status = runner.main(build_run_arguments(working_dir, resume_blocked=True))
+
+    pinned_stderr = capfd.readouterr().err
+    assert pinned_status == 1
+    assert "already pinned" in pinned_stderr
+    assert runner.load_topic(topic_dir) == blocked_topic
+    assert not archive_dir.exists()
+
+    moved_working_dir = working_dir.parent / "moved work tree"
+    working_dir.rename(moved_working_dir)
+    try:
+        missing_status = runner.main(["run", "--topic", "widget", "--resume-blocked"])
+        missing_stderr = capfd.readouterr().err
+    finally:
+        moved_working_dir.rename(working_dir)
+    assert missing_status == 1
+    assert "does not exist" in missing_stderr
+    assert runner.load_topic(topic_dir) == blocked_topic
+    assert not archive_dir.exists()
+    assert agents.turns() == ["plan", "implement", "review"]
+
+    queue_review(agents, cycle_dir, "complete")
+    resumed_status = runner.main(["run", "--topic", "widget", "--resume-blocked"])
+
+    assert resumed_status == 0
+    capfd.readouterr()
+    assert agents.turns() == ["plan", "implement", "review", "review"]
+    assert (archive_dir / "PLANNER_FEEDBACK.md").read_bytes() == b"Waiting.\n"
+
+
+def test_pending_plan_rejects_an_accept_verdict_without_confirmation_or_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Refuse a plan verdict outside the planning stage on a real pending plan.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a natively successful
+       plan that writes an accept verdict through the real cat)
+    -> main with the full first-use arguments (real: pin, run the plan, reject its
+       verdict before confirming or publishing anything).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = topic_dir / "task-01"
+    (topic_dir / "PLAN.md").write_text("# Stray plan\n")
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    agents.queue(
+        AgentOutcome(
+            writes=(
+                (task_dir / "IMPLEMENTOR_PROMPT.md", "Implement it.\n"),
+                (task_dir / "PROPOSED_PLAN.md", "# Draft plan\n"),
+                (task_dir / "verdict.json", '{"verdict": "accept"}'),
+            )
+        )
+    )
+
+    status = runner.main(build_run_arguments(working_dir))
+
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert str(task_dir / "verdict.json") in stderr
+    assert runner.load_topic(topic_dir).next_turn == "plan"
+    assert (topic_dir / "PLAN.md").read_text() == "# Stray plan\n"
+    assert not (task_dir / "cycle-01").exists()
+    assert agents.turns() == ["plan"]
+
+
+@pytest.mark.parametrize("mode", ["missing", "blank"])
+def test_pending_first_plan_ready_requires_a_nonblank_proposal(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    """Refuse a first ready plan without its own non-blank proposal.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a natively successful
+       plan writing a ready verdict with a missing or blank proposal)
+    -> main with the full first-use arguments (real: reject the candidate before
+       confirming ready or publishing the stray root plan).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = topic_dir / "task-01"
+    (topic_dir / "PLAN.md").write_text("# Stray plan\n")
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    writes: list[tuple[Path, str]] = [
+        (task_dir / "IMPLEMENTOR_PROMPT.md", "Implement it.\n"),
+        (task_dir / "verdict.json", '{"verdict": "ready"}'),
+    ]
+    if mode == "blank":
+        writes.append((task_dir / "PROPOSED_PLAN.md", "  \n"))
+    agents.queue(AgentOutcome(writes=tuple(writes)))
+
+    status = runner.main(build_run_arguments(working_dir))
+
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert str(task_dir / "PROPOSED_PLAN.md") in stderr
+    assert runner.load_topic(topic_dir).next_turn == "plan"
+    assert (topic_dir / "PLAN.md").read_text() == "# Stray plan\n"
+    assert not (task_dir / "cycle-01").exists()
+
+
+def test_failed_reply_and_blocked_draft_preserve_the_published_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Preserve PLAN.md bytes through a failed plan reply and a blocked draft.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a natively failed
+       plan writing a draft, then a blocked plan writing a new draft)
+    -> main with a bare run (real: fail the reply before validation)
+    -> main with a bare run (real: save blocked without publishing the draft).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    published_plan_path = arrange_task_two_plan(topic_dir, working_dir)
+    task_two_dir = topic_dir / "task-02"
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    agents.queue(
+        AgentOutcome(
+            completion="failed",
+            writes=(
+                (task_two_dir / "PROPOSED_PLAN.md", "# Draft\n"),
+                (task_two_dir / "IMPLEMENTOR_PROMPT.md", "Implement it.\n"),
+                (task_two_dir / "verdict.json", '{"verdict": "ready"}'),
+            ),
+        )
+    )
+
+    failed_status = runner.main(["run", "--topic", "widget"])
+
+    assert failed_status == 1
+    capfd.readouterr()
+    assert published_plan_path.read_text() == "# Published plan\n"
+    assert runner.load_topic(topic_dir).next_turn == "plan"
+
+    agents.queue(
+        AgentOutcome(
+            writes=(
+                (task_two_dir / "PROPOSED_PLAN.md", "# Newer draft\n"),
+                (task_two_dir / "PLANNER_FEEDBACK.md", "Blocked.\n"),
+                (task_two_dir / "verdict.json", '{"verdict": "blocked"}'),
+            )
+        )
+    )
+    blocked_status = runner.main(["run", "--topic", "widget"])
+
+    blocked_stderr = capfd.readouterr().err
+    assert blocked_status == 1
+    assert blocked_stderr.splitlines()[-1] == (
+        f"blocked: topic widget task 02 plan feedback {task_two_dir / 'PLANNER_FEEDBACK.md'}"
+    )
+    assert published_plan_path.read_text() == "# Published plan\n"
+    assert runner.load_topic(topic_dir).next_turn == "blocked"
+
+
+def arrange_ready_topic(topic_dir: Path, working_dir: Path, task_number: int = 1) -> runner.Topic:
+    """Arrange a saved ready checkpoint with its assignment and proposal on disk."""
+    task_dir = topic_dir / f"task-{task_number:02d}"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    (task_dir / "IMPLEMENTOR_PROMPT.md").write_text("Implement it.\n")
+    (task_dir / "PROPOSED_PLAN.md").write_text("# Recovered plan\n")
+    ready_topic = runner.Topic(
+        topic="widget",
+        current_task=task_number,
+        current_cycle=1,
+        next_turn="ready",
+        previous_task_final_cycle=2 if task_number > 1 else None,
+        working_dir=working_dir,
+        planner=runner.Role("claude", "model-r", session_id="rev-1"),
+        implementor=runner.Role("claude", "model-i"),
+    )
+    runner.save_topic(topic_dir, ready_topic)
+    return ready_topic
+
+
+def test_ready_recovery_after_publication_replays_without_planning(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Replay a ready checkpoint whose plan replacement already happened.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay implementation and a
+       completing review through the real cat)
+    -> main with a bare run (real: republish the same proposal bytes idempotently
+       and dispatch implementation with no planner call).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    arrange_ready_topic(topic_dir, working_dir)
+    (topic_dir / "PLAN.md").write_text("# Recovered plan\n")
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_successful_continuation(agents, topic_dir / "task-01" / "cycle-01")
+
+    status = runner.main(["run", "--topic", "widget"])
+
+    assert status == 0
+    capfd.readouterr()
+    assert agents.turns() == ["implement", "review"]
+    assert (topic_dir / "PLAN.md").read_text() == "# Recovered plan\n"
+    assert list((topic_dir / "task-01").glob("plan-*")) == []
+
+
+def test_ready_refuses_an_occupied_cycle_target_before_publishing(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Refuse a ready continuation into an occupied cycle 01 without publishing.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> main with a bare run (real: refuse the occupied target before publication).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    ready_topic = arrange_ready_topic(topic_dir, working_dir)
+    (topic_dir / "PLAN.md").write_text("# Old plan\n")
+    cycle_01_dir = topic_dir / "task-01" / "cycle-01"
+    cycle_01_dir.mkdir()
+    (cycle_01_dir / "marker.txt").write_text("keep\n")
+    agents = ExternalAgents(monkeypatch, topic_dir)
+
+    status = runner.main(["run", "--topic", "widget"])
+
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert f"Directory {cycle_01_dir} already exists; refusing to allocate it." in stderr
+    assert (topic_dir / "PLAN.md").read_text() == "# Old plan\n"
+    assert (cycle_01_dir / "marker.txt").read_text() == "keep\n"
+    assert runner.load_topic(topic_dir) == ready_topic
+    assert agents.requests == []
+
+
+def test_accepted_refuses_an_occupied_next_task_target(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Refuse an accepted continuation into an occupied next task directory.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> main with a bare run (real: refuse the occupied task 02 before saving).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    accepted_topic = runner.Topic(
+        topic="widget",
+        current_task=1,
+        current_cycle=2,
+        next_turn="accepted",
+        implementation_attempt=1,
+        working_dir=working_dir,
+        planner=runner.Role("claude", "model-r", session_id="rev-1"),
+        implementor=runner.Role("claude", "model-i", session_id="imp-1"),
+    )
+    runner.save_topic(topic_dir, accepted_topic)
+    (topic_dir / "PLAN.md").write_text("# Plan\n")
+    task_two_dir = topic_dir / "task-02"
+    task_two_dir.mkdir()
+    (task_two_dir / "marker.txt").write_text("keep\n")
+    agents = ExternalAgents(monkeypatch, topic_dir)
+
+    status = runner.main(["run", "--topic", "widget"])
+
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert f"Directory {task_two_dir} already exists; refusing to allocate it." in stderr
+    assert (task_two_dir / "marker.txt").read_text() == "keep\n"
+    assert runner.load_topic(topic_dir) == accepted_topic
+    assert agents.requests == []
+
+
+def test_ready_save_recovers_when_the_cycle_directory_was_never_created(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Create the recorded cycle directory when recovering a saved implement state.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay implementation and a
+       completing review through the real cat)
+    -> main with a bare run from a saved implement state whose cycle directory is
+       absent (real: execute_turn creates the recorded directory).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_one_dir = topic_dir / "task-01"
+    task_one_dir.mkdir()
+    (task_one_dir / "IMPLEMENTOR_PROMPT.md").write_text("Implement it.\n")
+    (task_one_dir / "PROPOSED_PLAN.md").write_text("# Plan\n")
+    (topic_dir / "PLAN.md").write_text("# Plan\n")
+    runner.save_topic(
+        topic_dir,
+        runner.Topic(
+            topic="widget",
+            current_task=1,
+            current_cycle=1,
+            next_turn="implement",
+            working_dir=working_dir,
+            planner=runner.Role("claude", "model-r", session_id="rev-1"),
+            implementor=runner.Role("claude", "model-i", session_id="imp-1"),
+        ),
+    )
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_successful_continuation(agents, task_one_dir / "cycle-01")
+
+    status = runner.main(["run", "--topic", "widget"])
+
+    assert status == 0
+    capfd.readouterr()
+    assert agents.turns() == ["implement", "review"]
+    assert (task_one_dir / "cycle-01" / "implement-01.jsonl").is_file()
+
+
+def test_accepted_save_recovers_when_the_next_task_directory_was_never_created(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Create the recorded task directory when recovering a saved task 02 plan.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay the task 02 plan,
+       implementation and completing review through the real cat)
+    -> main with a bare run from a saved task 02 plan state whose task directory
+       is absent (real: execute_turn creates the recorded directory).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    arrange_task_two_plan(topic_dir, working_dir)
+    task_two_dir = topic_dir / "task-02"
+    task_two_dir.rmdir()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(agents, task_two_dir, proposal="# Plan v2\n", assignment="Add reporting.\n")
+    queue_implementation(agents, task_two_dir / "cycle-01")
+    queue_review(agents, task_two_dir / "cycle-01", "complete")
+
+    status = runner.main(["run", "--topic", "widget"])
+
+    assert status == 0
+    capfd.readouterr()
+    assert agents.turns() == ["plan", "implement", "review"]
+    assert (task_two_dir / "plan-01.jsonl").is_file()
+    final_topic = runner.load_topic(topic_dir)
+    assert (final_topic.current_task, final_topic.next_turn) == (2, "complete")
+
+
+def test_failed_first_task_two_plan_keeps_coordinates_and_new_implementor_is_reused(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Keep task 02 cycle 01 disk state after a failed first plan, then reuse its session.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay task 01 to acceptance,
+       a natively failed task 02 plan, then task 02 corrections through the real cat)
+    -> main with the full first-use arguments (real: stop at the failed plan)
+    -> main with a bare run (real: plan task 02 and correct cycle 02 reusing the
+       fresh task 02 implementor session).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_one_dir = topic_dir / "task-01"
+    task_two_dir = topic_dir / "task-02"
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(agents, task_one_dir, proposal="# Plan v1\n", assignment="Validate.\n")
+    queue_implementation(agents, task_one_dir / "cycle-01")
+    queue_review(agents, task_one_dir / "cycle-01", "accept", "Accepted.\n")
+    agents.queue(
+        AgentOutcome(
+            completion="failed",
+            writes=((task_two_dir / "IMPLEMENTOR_PROMPT.md", "Stale assignment.\n"),),
+        )
+    )
+
+    first_status = runner.main(build_run_arguments(working_dir))
+
+    assert first_status == 1
+    capfd.readouterr()
+    failed_topic = runner.load_topic(topic_dir)
+    assert (
+        failed_topic.current_task,
+        failed_topic.current_cycle,
+        failed_topic.next_turn,
+        failed_topic.previous_task_final_cycle,
+        failed_topic.implementor.session_id,
+    ) == (2, 1, "plan", 1, None)
+    assert failed_topic.planner.session_id is not None
+    task_one_implements = find_requests_with_turn(agents, "implement", task=1)
+    task_one_session_id = read_option_value(task_one_implements[0].command, "--session-id")
+
+    queue_plan(agents, task_two_dir, proposal="# Plan v2\n", assignment="Add reporting.\n")
+    queue_implementation(agents, task_two_dir / "cycle-01")
+    queue_review(agents, task_two_dir / "cycle-01", "reject", "Fix reporting.\n")
+    queue_implementation(agents, task_two_dir / "cycle-02")
+    queue_review(agents, task_two_dir / "cycle-02", "complete")
+    second_status = runner.main(["run", "--topic", "widget"])
+
+    assert second_status == 0
+    capfd.readouterr()
+    task_two_plan = find_requests_with_turn(agents, "plan", task=2)[1]
+    assert_prompt_matches_handoff(task_two_plan)
+    assert read_option_value(task_two_plan.command, "--resume") == failed_topic.planner.session_id
+    task_two_implements = find_requests_with_turn(agents, "implement", task=2)
+    task_two_session_id = read_option_value(task_two_implements[0].command, "--session-id")
+    assert task_two_session_id != task_one_session_id
+    assert read_option_value(task_two_implements[1].command, "--resume") == task_two_session_id
+    assert_prompt_matches_handoff(task_two_implements[1])
+
+
+def test_six_first_pass_tasks_succeed_under_a_budget_of_one(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Complete six tasks with no rejections under --max-cycles 1.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay plan, implementation
+       and review for six tasks through the real cat)
+    -> main with the full first-use arguments and budget one (real: accept five
+       tasks and complete the sixth).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    for task_number in range(1, 7):
+        task_dir = topic_dir / f"task-{task_number:02d}"
+        cycle_dir = task_dir / "cycle-01"
+        verdict = "complete" if task_number == 6 else "accept"
+        queue_plan(
+            agents, task_dir, proposal=f"# Plan {task_number}\n",
+            assignment=f"Do task {task_number}.\n",
+        )
+        queue_implementation(agents, cycle_dir)
+        queue_review(agents, cycle_dir, verdict, f"Task {task_number} done.\n")
+
+    status = runner.main(build_run_arguments(working_dir, max_cycles=1))
+
+    assert status == 0
+    assert agents.turns() == ["plan", "implement", "review"] * 6
+    assert all(
+        read_option_value(request.command, "--resume") is not None
+        for request in agents.requests
+        if request.handoff is not None and request.handoff["turn"] == "review"
+    )
+    final_topic = runner.load_topic(topic_dir)
+    assert (
+        final_topic.current_task,
+        final_topic.current_cycle,
+        final_topic.previous_task_final_cycle,
+        final_topic.next_turn,
+    ) == (6, 1, 1, "complete")
+
+
+def test_fifth_rejection_resumes_with_budget_one_without_recounting(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Allocate cycle 06 on a fresh budget of one and exhaust it at that rejection.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: reject five cycles, then
+       implement and reject cycle 06 through the real cat)
+    -> main with the default budget (real: stop at the fifth rejection)
+    -> main with --max-cycles 1 (real: continue into cycle 06, whose rejection is
+       this invocation's first and exhausts the budget).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_cycles(agents, topic_dir, ["reject"] * 5)
+    assert runner.main(build_run_arguments(working_dir)) == 1
+    capfd.readouterr()
+    assert runner.load_topic(topic_dir).next_turn == "rejected"
+    cycle_06_dir = topic_dir / "task-01" / "cycle-06"
+    assert not cycle_06_dir.exists()
+
+    queue_implementation(agents, cycle_06_dir)
+    queue_review(agents, cycle_06_dir, "reject", "Still wrong.\n")
+    status = runner.main(["run", "--topic", "widget", "--max-cycles", "1"])
+
+    stderr = capfd.readouterr().err
+    feedback_path = cycle_06_dir / "PLANNER_FEEDBACK.md"
+    assert status == 1
+    assert agents.turns()[-2:] == ["implement", "review"]
+    assert stderr.splitlines()[-2:] == [
+        f"rejected: topic widget task 01 cycle 06 feedback {feedback_path}",
+        f"budget of 1 cycles exhausted: topic widget task 01 cycle 06 rejected, feedback {feedback_path}",
+    ]
+    resumed_topic = runner.load_topic(topic_dir)
+    assert (resumed_topic.current_cycle, resumed_topic.next_turn) == (6, "rejected")
+
+
+def test_codex_implementor_gets_a_distinct_thread_per_task(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Adopt a fresh Codex thread for each task's implementor.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay both tasks through
+       the real cat, observing a different Codex thread per task)
+    -> main with the full first-use arguments (real: accept task 01, then adopt
+       the task 02 thread without resuming task 01's).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    task_one_dir = topic_dir / "task-01"
+    task_two_dir = topic_dir / "task-02"
+    queue_plan(agents, task_one_dir)
+    agents.queue(
+        AgentOutcome(
+            codex_thread_id="thread-task-1",
+            writes=(
+                (task_one_dir / "cycle-01" / "IMPLEMENTOR_FEEDBACK.md", "Done.\n"),
+            ),
+        )
+    )
+    queue_review(agents, task_one_dir / "cycle-01", "accept")
+    queue_plan(agents, task_two_dir)
+    agents.queue(
+        AgentOutcome(
+            codex_thread_id="thread-task-2",
+            writes=(
+                (task_two_dir / "cycle-01" / "IMPLEMENTOR_FEEDBACK.md", "Done.\n"),
+            ),
+        )
+    )
+    queue_review(agents, task_two_dir / "cycle-01", "complete")
+
+    status = runner.main(
+        build_run_arguments(working_dir, implementor_cli="codex", implementor_model="implement-model")
+    )
+
+    assert status == 0
+    capfd.readouterr()
+    implement_requests = find_requests_with_turn(agents, "implement")
+    assert all("resume" not in request.command for request in implement_requests)
+    assert runner.load_topic(topic_dir).implementor.session_id == "thread-task-2"
+
+
+def test_pi_planner_session_file_is_retained_across_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Resume the same Pi planner session file into the second task.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay both tasks through
+       the real cat, creating the Pi session file on the first launch)
+    -> main with a Pi planner (real: accept task 01, then plan and review task 02
+       through the established Pi session path).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    for task_number, verdict in ((1, "accept"), (2, "complete")):
+        task_dir = topic_dir / f"task-{task_number:02d}"
+        queue_plan(agents, task_dir)
+        queue_implementation(agents, task_dir / "cycle-01")
+        queue_review(agents, task_dir / "cycle-01", verdict)
+
+    status = runner.main(build_run_arguments(working_dir, planner_cli="pi"))
+
+    assert status == 0
+    capfd.readouterr()
+    planner_requests = [
+        request for request in agents.requests
+        if request.handoff is not None and request.handoff["turn"] in ("plan", "review")
+    ]
+    first_session_id = read_option_value(planner_requests[0].command, "--session-id")
+    resumed_session_paths = {
+        read_option_value(request.command, "--session") for request in planner_requests[1:]
+    }
+    assert len(resumed_session_paths) == 1
+    resumed_session_path = Path(resumed_session_paths.pop())
+    assert resumed_session_path.name.endswith(f"_{first_session_id}.jsonl")
+    assert runner.load_topic(topic_dir).planner.session_id == first_session_id
+
+
+def test_agent_create_chat_happens_once_before_the_first_task_only(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Create one agent chat for the planner and place its helpers in task 01.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay the create-chat helper
+       and both tasks through the real cat)
+    -> main with an agent planner (real: create the chat at the first plan, then
+       resume it for task 02 without another helper launch).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    agents.queue(AgentOutcome())
+    for task_number, verdict in ((1, "accept"), (2, "complete")):
+        task_dir = topic_dir / f"task-{task_number:02d}"
+        queue_plan(agents, task_dir)
+        queue_implementation(agents, task_dir / "cycle-01")
+        queue_review(agents, task_dir / "cycle-01", verdict)
+
+    status = runner.main(build_run_arguments(working_dir, planner_cli="agent"))
+
+    assert status == 0
+    capfd.readouterr()
+    create_chat_requests = [
+        request for request in agents.requests if request.command[:2] == ["agent", "create-chat"]
+    ]
+    assert len(create_chat_requests) == 1
+    first_task_dir = topic_dir / "task-01"
+    second_task_dir = topic_dir / "task-02"
+    assert (first_task_dir / "plan-01.create-chat.stdout.txt").is_file()
+    assert (first_task_dir / "plan-01.create-chat.stderr.txt").is_file()
+    assert list(second_task_dir.rglob("*create-chat*")) == []
+    created_session_id = (first_task_dir / "plan-01.create-chat.stdout.txt").read_text().strip()
+    task_two_plan = find_request_with_turn(agents, "plan", task=2)
+    assert read_option_value(task_two_plan.command, "--resume") == created_session_id
+
+
+def test_pin_collision_leaves_the_topic_unconfigured(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Refuse first-use pinning when task 01 appeared after preparation.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: prove no child is launched)
+    -> main with the full first-use arguments (real: refuse before saving anything
+       pinned).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_01_dir = topic_dir / "task-01"
+    task_01_dir.mkdir()
+    (task_01_dir / "marker.txt").write_text("keep\n")
+    agents = ExternalAgents(monkeypatch, topic_dir)
+
+    status = runner.main(build_run_arguments(working_dir))
+
+    stderr = capfd.readouterr().err
+    assert status == 1
+    assert "configuration not pinned" in stderr
+    assert f"Directory {task_01_dir} already exists; refusing to allocate it." in stderr
+    assert runner.load_topic(topic_dir).working_dir is None
+    assert (task_01_dir / "marker.txt").read_text() == "keep\n"
+    assert agents.requests == []
+
+
+def test_implement_contract_orders_rejections_past_ninety_nine(
+    monkeypatch: pytest.MonkeyPatch,
+    topic_dir: Path,
+    working_dir: Path,
+) -> None:
+    """List rejection inputs in numeric order through cycle 99 for cycle 100.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a successful
+       implementation through the real cat)
+    -> execute_turn (real: behaviour under test) -> check_turn_inputs (real).
+    """
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    task_dir = topic_dir / "task-01"
+    write_cycle_files(task_dir, "IMPLEMENTOR_PROMPT.md")
+    for cycle_number in range(1, 100):
+        write_cycle_files(
+            topic_dir / "task-01" / f"cycle-{cycle_number:02d}", "PLANNER_FEEDBACK.md"
+        )
+    arrange_turn_topic(topic_dir, working_dir, "implement", current_cycle=100)
+    cycle_100_dir = topic_dir / "task-01" / "cycle-100"
+    agents.queue(
+        AgentOutcome(
+            writes=((cycle_100_dir / "IMPLEMENTOR_FEEDBACK.md", "Done.\n"),)
+        )
+    )
+
+    with active_session() as session:
+        runner.execute_turn(topic_dir, runner.load_topic(topic_dir), False, session.invocation)
+
+    request = agents.requests[-1]
+    assert_prompt_matches_handoff(request)
+    expected_keys = ["implementor_prompt_path"] + [
+        f"rejection_{cycle_number:02d}_path" for cycle_number in range(1, 100)
+    ]
+    assert list(request.handoff["read_paths"]) == expected_keys
+    prompt = request.command[-1]
+    assert prompt.index("rejection_98_path:") < prompt.index("rejection_99_path:")
+    assert "rejection_100_path" not in prompt
+
+
+def test_every_worker_prompt_matches_its_contract_including_the_resumed_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    root_dir: Path,
+    working_dir: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Compare every delivered prompt with its handoff contract, resumed plan included.
+
+    Relevant call order:
+    test
+    -> ExternalAgents (substituted for spawn_process: replay a blocked plan, then
+       a ready reassessment plan, implementation and completing review)
+    -> main (real: stop at the blocker, then acknowledge and run to completion).
+    """
+    monkeypatch.setenv("AGENTS_REPO_ROOT", str(root_dir))
+    topic_dir = create_prepared_topic(root_dir)
+    capfd.readouterr()
+    task_dir = topic_dir / "task-01"
+    cycle_dir = task_dir / "cycle-01"
+    agents = ExternalAgents(monkeypatch, topic_dir)
+    queue_plan(
+        agents, task_dir, verdict="blocked", proposal=None, assignment=None,
+        feedback="Need the token.\n",
+    )
+    assert runner.main(build_run_arguments(working_dir)) == 1
+    capfd.readouterr()
+
+    queue_plan(agents, task_dir)
+    queue_implementation(agents, cycle_dir)
+    queue_review(agents, cycle_dir, "complete")
+    assert runner.main(["run", "--topic", "widget", "--resume-blocked"]) == 0
+    capfd.readouterr()
+
+    requests_with_handoffs = [request for request in agents.requests if request.handoff is not None]
+    assert len(requests_with_handoffs) == 4
+    for request in requests_with_handoffs:
+        assert_prompt_matches_handoff(request)
+    resumed_plan = requests_with_handoffs[1]
+    assert resumed_plan.handoff["turn"] == "plan"
+    assert "previous_blocker_path" in resumed_plan.handoff["read_paths"]
+    assert "Read previous_blocker_path. The operator has authorised reassessment" in (
+        resumed_plan.command[-1]
+    )
