@@ -985,6 +985,7 @@ def build_turn_command(
             options = [
                 "agent",
                 "-p",
+                "--trust",
                 "--output-format",
                 "stream-json",
                 "--model",

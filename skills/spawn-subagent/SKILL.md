@@ -22,10 +22,11 @@ Read the `.stdout.txt` file once the subagent finishes (and `.stderr.txt` for er
 | CLI | Start session | Resume session |
 | --- | --- | --- |
 | `pi` | `pi -p --session-id <id> "<prompt>"` | `pi -p --session-id <id> "<prompt>"` |
-| `agent` | `id=$(agent create-chat)` then `agent -p --resume "$id" "<prompt>"` | `agent -p --resume "$id" "<prompt>"` |
+| `agent` | `id=$(agent create-chat)` then `agent -p --trust --resume "$id" "<prompt>"` | `agent -p --trust --resume "$id" "<prompt>"` |
 | `codex` | `codex exec "<prompt>"` | `codex exec resume <session-id> "<prompt>"` |
 | `claude` | `claude -p --session-id <uuid> "<prompt>"` | `claude -p --resume <uuid> "<prompt>"` |
 
 ## Notes
 
 - Use the CLI requested by the user; if not specified, use the one corresponding to the chatbox currently being used by the user.
+- Always pass `--trust` to `agent -p` when redirecting stdio, otherwise it hangs silently waiting on workspace trust. Add `--workspace <dir>` when targeting another directory and `--force` when tool approval bypass is authorised.

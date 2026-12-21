@@ -1844,6 +1844,7 @@ def expand_command(
             [
                 "agent",
                 "-p",
+                "--trust",
                 "--output-format",
                 "stream-json",
                 "--model",
@@ -1991,6 +1992,7 @@ def test_launch_phase_contract(
             [
                 "agent",
                 "-p",
+                "--trust",
                 "--output-format",
                 "stream-json",
                 "--model",
