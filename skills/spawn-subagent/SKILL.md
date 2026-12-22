@@ -9,22 +9,32 @@ Spawn a subagent using the `pi`, `agent`, `codex`, or `claude` CLI with a persis
 
 ## Commands
 
-Create `$AGENTS_REPO_ROOT/.subagents/` if it does not exist (if `$AGENTS_REPO_ROOT` is unset or empty, stop and ask the user to set it instead of guessing). Redirect stdout and stderr for every call to files in it named with a sortable timestamp and topic, e.g.:
+If `$AGENTS_REPO_ROOT` is unset or empty, stop and ask the user to set it. Use a fresh timestamp and topic for every turn, including resumes:
 
 ```bash
-<command> \
-  > "$AGENTS_REPO_ROOT/.subagents/2026-07-29-153000-<topic>.stdout.txt" \
-  2> "$AGENTS_REPO_ROOT/.subagents/2026-07-29-153000-<topic>.stderr.txt"
+mkdir -p "$AGENTS_REPO_ROOT/.subagents"
+log_path="$AGENTS_REPO_ROOT/.subagents/2026-07-29-153000-<topic>"
+<command> > "$log_path.stdout.jsonl" 2> "$log_path.stderr.txt"
 ```
 
-Read the `.stdout.txt` file once the subagent finishes (and `.stderr.txt` for errors or `codex`'s session ID). Always run with a session so follow-up turns can reuse its context.
+Keep the session ID for follow-up turns. For Cursor, run `id=$(agent create-chat)` once before the first turn. For Codex, use `thread_id` from the `thread.started` event.
 
 | CLI | Start session | Resume session |
 | --- | --- | --- |
-| `pi` | `pi -p --session-id <id> "<prompt>"` | `pi -p --session-id <id> "<prompt>"` |
-| `agent` | `id=$(agent create-chat)` then `agent -p --trust --resume "$id" "<prompt>"` | `agent -p --trust --resume "$id" "<prompt>"` |
-| `codex` | `codex exec "<prompt>"` | `codex exec resume <session-id> "<prompt>"` |
-| `claude` | `claude -p --session-id <uuid> "<prompt>"` | `claude -p --resume <uuid> "<prompt>"` |
+| `pi` | `pi -p --mode json --session-id <id> "<prompt>"` | `pi -p --mode json --session-id <id> "<prompt>"` |
+| `agent` | `agent -p --trust --output-format stream-json --resume "$id" "<prompt>"` | `agent -p --trust --output-format stream-json --resume "$id" "<prompt>"` |
+| `codex` | `codex exec --json "<prompt>"` | `codex exec resume --json <session-id> "<prompt>"` |
+| `claude` | `claude -p --verbose --output-format stream-json --session-id <uuid> "<prompt>"` | `claude -p --verbose --output-format stream-json --resume <uuid> "<prompt>"` |
+
+## Read the result
+
+Extract the final response and available metrics without reading the full stream into context. For example, with Cursor or Claude:
+
+```bash
+jq 'select(.type == "result") | {result, usage, duration_ms, total_cost_usd}' "$log_path.stdout.jsonl"
+```
+
+Cursor omits USD cost. For Codex, read the last completed `agent_message` and `turn.completed` usage (no duration or cost). Check stderr for errors.
 
 ## Notes
 
