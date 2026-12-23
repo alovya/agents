@@ -42,11 +42,9 @@ log_path="$log_dir/$(date -u +%Y-%m-%d-%H%M%S)-$topic"
 
 ## Verify the result
 
-Require exit status zero. Use `jq` on `"$log_path.stdout.jsonl"` to check the session, requested model and completion before using the response. On failure or mismatch, check `"$log_path.stderr.txt"` and report the error.
+Require exit status zero and a completed response before using the output (for example, `result` with `is_error == false` for `agent`/`claude`, `stopReason == "stop"` for `pi`, or `turn.completed` for `codex`). Check the session ID and that the reported model matches what was requested, allowing for CLI display formatting rather than requiring exact string equality with the CLI flag.
 
-- `agent` and `claude`: match `session_id` and `model` in `system/init`. Require a final `result` with `is_error == false`.
-- `pi`: match `id` in `session` (no model there). Verify `message.model` on assistant `message_end` events and require the final `message.stopReason == "stop"`.
-- `codex`: match `thread_id` in `thread.started` and require `turn.completed`. The start event omits the model; check `--model` without claiming runtime confirmation.
+If a subagent fails to launch or exits with an error, inspect `"$log_path.stderr.txt"`, fix the invocation or retry transient failures until it launches cleanly; never substitute another model or silently fall back to working solo. Only stop and report an error if the CLI or requested model is genuinely unavailable.
 
 Extract only the final answer. Leave token and cost accounting in the logs unless explicitly requested. Pick the matching filter:
 
