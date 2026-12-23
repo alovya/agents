@@ -42,7 +42,7 @@ def parse_arguments() -> argparse.Namespace:
         run.add_argument(f"--{role}-cli", choices=["agent", "pi", "claude", "codex"])
         run.add_argument(f"--{role}-model")
         run.add_argument(f"--{role}-bypass-permissions", action="store_true")
-    run.add_argument("--max-cycles", type=int, default=5)
+    run.add_argument("--max-cycles", type=int, default=13)
     run.add_argument("--resume-blocked", action="store_true")
     return parser.parse_args()
 

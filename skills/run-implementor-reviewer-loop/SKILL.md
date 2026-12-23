@@ -36,7 +36,7 @@ If configuration fails, fix the cause and rerun the full first-use command. Repe
 
 ## Later runs
 
-Set `runner_path` as above if this is a new shell. Recover any configured topic (after failure, cancellation, rejection or exhausted budget) with a bare run, optionally with another budget (`--max-cycles 3`; default 5):
+Set `runner_path` as above if this is a new shell. Recover any configured topic (after failure, cancellation, rejection or exhausted budget) with a bare run, optionally with another budget (`--max-cycles 3`; default 13):
 
 ```bash
 python3 "$runner_path" run --topic widget-fix
