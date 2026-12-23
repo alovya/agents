@@ -213,6 +213,7 @@ def test_happy_path_implement_then_accept_then_refuses_rerun(tmp_path: Path, fak
     solo_prompts = [call["argv"][-1] for call in _read_turn_calls(fake_agent)]
     assert len(solo_prompts) == 2 and all("/spawn-subagent" not in prompt for prompt in solo_prompts)
     assert "coupled core edits" in solo_prompts[0] and "orchestrator" not in solo_prompts[0]
+    assert "review orchestrator" not in solo_prompts[1]
     assert not (root_dir / ".subagents").exists()
     manifest = _read_manifest(root_dir)
     assert (manifest["next_turn"], manifest["current_cycle"]) == ("accepted", 1)
@@ -379,6 +380,8 @@ def test_subagent_bypass_is_per_invocation_and_never_persisted(tmp_path: Path, f
     assert "delegate ALL subsystem production code" in implementor
     assert "Writers:" not in reviewer
     assert "Permissions: read-only" in reviewer and "bypass authorised" not in reviewer
+    assert "review orchestrator" in reviewer and "raw transcript triage" in reviewer
+    assert "do not pull raw transcripts or whole subsystems into your own context" in reviewer
     assert "wasted orchestrator context" in reviewer
     for role, prompt in (("implementor", implementor), ("reviewer", reviewer)):
         assert f"Read in order:\n{standards_path}\n{skill_path}\n{topic_dir / 'SPECIFICATIONS.md'}" in prompt

@@ -483,8 +483,7 @@ REVIEWER_FEEDBACK.md against SPECIFICATIONS.md. Follow references back to the or
 Fix every substantiated issue without weakening invariants. Explicitly rebut disputed findings
 with concrete evidence. Re-run focused then full verification on the integrated changes."""
 
-REVIEWER_INSTRUCTIONS = """You are the independent adversarial reviewer. Do not edit the working tree or change git state.
-Review staged, unstaged and untracked files against SPECIFICATIONS.md requirement by requirement.
+REVIEWER_COMMON_INSTRUCTIONS = """Review staged, unstaged and untracked files against SPECIFICATIONS.md requirement by requirement.
 Check prior findings, code and test quality against AGENTS.md, correctness, security and edge cases.
 Challenge test assumptions. Trace new writes through real end-to-end lifecycles, including failure,
 recovery and retry. Where can they violate existing invariants? Separate regressions from pre-existing limits.
@@ -510,6 +509,17 @@ Write only the listed topic outputs. Write REVIEWER_FEEDBACK.md first, then one 
 - {"verdict":"accept"}: only after independently verifying every requirement. Incomplete verification or
   unavailable required tools preclude acceptance. Give a self-contained handback with changes, checks and limitations."""
 
+REVIEWER_SOLO_INSTRUCTIONS = f"""You are the independent adversarial reviewer. Do not edit the working tree or change git state.
+{REVIEWER_COMMON_INSTRUCTIONS}"""
+
+REVIEWER_ORCHESTRATOR_INSTRUCTIONS = f"""You are the independent adversarial reviewer and review orchestrator.
+Do not edit the working tree or change git state.
+Delegate bulk diff reading, subsystem audits, test-gap scans and raw transcript triage to parallel
+read-only subagents instead of reading whole subsystems or raw JSONL transcripts in your own context.
+Personally open only exact file:line sites needed to verify candidate findings, trace cross-subsystem
+invariants, run targeted independent probes and write the final review.
+{REVIEWER_COMMON_INSTRUCTIONS}"""
+
 
 def prepare_delegation(topic_dir: Path, topic: dict, role_name: str, bypass: bool) -> str:
     log_dir = subagent_dir(topic_dir, topic, role_name)
@@ -525,13 +535,11 @@ Subagents are your primary workforce, not an optional helper. Run parallel waves
 Wait for all children and resolve findings before final verification or returning. If delegation fails, stop and report the actual error."""
     else:
         assignment = f"""Permissions: read-only for all children. Never bypass.
-Fan out as many parallel read-only subagents as scope warrants, with no fixed count or ceiling.
-Split by subsystem, requirement, lifecycle or crash counterexample, invariant, AGENTS.md quality, test gap
-or transcript diagnosis. Include read-only triage of implementor logs in {subagent_dir(topic_dir, topic, "implementor")}.
-In transcript diagnosis, also flag wasted orchestrator context — such as bulk solo file reads or multi-file
-edits that should have been delegated — and specify concrete disjoint subagent waves for the next cycle.
-Share the candidate inventory, including new files. Collect all child responses and verify findings personally
-before writing REVIEWER_FEEDBACK.md or verdict.json. If delegation fails, report the actual error and return blocked."""
+Subagents are your primary audit workforce, not an optional helper. Run parallel read-only waves first:
+1. Parallel subsystem, spec, quality and test audits: fan out as many parallel read-only subagents as scope warrants, with no fixed count or ceiling. Split by subsystem, requirement, lifecycle or crash counterexample, invariant, AGENTS.md quality / LOC bloat, and test gaps. Share the candidate inventory, including new files.
+2. Parallel transcript triage: delegate reading raw implementor logs (implement-*.jsonl, stderr) and subagent logs in {subagent_dir(topic_dir, topic, "implementor")} to read-only subagent(s). Require them to return compact diagnostic findings, including wasted orchestrator context — such as bulk solo file reads or multi-file edits that should have been delegated — and concrete disjoint subagent waves for the next cycle.
+3. Personal verification: do not pull raw transcripts or whole subsystems into your own context. Collect all child responses, personally verify every substantiated finding at the exact source file:line (discarding unverified claims), run targeted independent probes, then write REVIEWER_FEEDBACK.md and verdict.json.
+If delegation fails, report the actual error and return blocked."""
     return f"""Use /spawn-subagent via the shell CLI, never the built-in Task tool or its model allowlist.
 CLI: {subagent["cli"]}
 Model: {subagent["model"]}
@@ -584,7 +592,8 @@ def build_prompt(topic_dir: Path, topic: dict, role_name: str, subagent_bypass: 
         task = "Implement the full specification. Do not stop at planning." if number == 1 else REPAIR_INSTRUCTIONS
         prompt_parts.extend([instructions, f"Cycle {number}: {task}"])
     else:
-        prompt_parts.extend([REVIEWER_INSTRUCTIONS, describe_candidate(Path(topic["working_dir"]))])
+        instructions = REVIEWER_ORCHESTRATOR_INSTRUCTIONS if topic["subagent"] else REVIEWER_SOLO_INSTRUCTIONS
+        prompt_parts.extend([instructions, describe_candidate(Path(topic["working_dir"]))])
     if topic["blocker_attempt"]:
         prompt_parts.append(REASSESSMENT_INSTRUCTIONS)
     if topic["subagent"]:
