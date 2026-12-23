@@ -225,6 +225,10 @@ def test_happy_path_implement_then_accept_then_refuses_rerun(tmp_path: Path, fak
 
 def test_reject_loop_feedback_sessions_and_max_cycles(tmp_path: Path, fake_agent: FakeAgent) -> None:
     root_dir, working_dir, topic_dir = _arrange_topic(tmp_path)
+    standards_path = root_dir / "AGENTS.md"
+    standards_path.write_text("Check the widget contract.")
+    head = _run_git(working_dir, "rev-parse", "HEAD").stdout.strip()
+    (working_dir / "widget.py").touch()
     actions = [{}, {"verdict": "reject", "feedback": "fix the widget\n"}]
     actions += [{}, {"verdict": "accept", "feedback": "accepted evidence\n"}]
     _script_actions(fake_agent, actions)
@@ -235,6 +239,7 @@ def test_reject_loop_feedback_sessions_and_max_cycles(tmp_path: Path, fake_agent
     manifest = _read_manifest(root_dir)
     assert (manifest["next_turn"], manifest["current_cycle"]) == ("rejected", 1)
 
+    (working_dir / "widget.py").rename(working_dir / "repair.py")
     resumed = _invoke_cli(root_dir, "run", "--topic", TOPIC)
 
     assert resumed.returncode == 0, resumed.stderr
@@ -243,6 +248,14 @@ def test_reject_loop_feedback_sessions_and_max_cycles(tmp_path: Path, fake_agent
     assert (manifest["next_turn"], manifest["current_cycle"]) == ("accepted", 2)
     calls = _read_turn_calls(fake_agent)
     assert len(calls) == 4 and str(topic_dir / "cycle-01" / "REVIEWER_FEEDBACK.md") in calls[2]["argv"][-1]
+    initial, review, repair, reassessment = [call["argv"][-1] for call in calls]
+    for prompt in (initial, review, repair, reassessment):
+        assert f"Read in order:\n{standards_path}\n{topic_dir / 'SPECIFICATIONS.md'}" in prompt
+        assert "/reread-agents-md" in prompt and standards_path.read_text() not in prompt
+    assert "Do not stop at planning." in initial and "Do not stop at planning." not in repair
+    assert "numbered finding" in repair and "rebut" in repair
+    assert head in review and "?? widget.py" in review
+    assert "?? repair.py" in reassessment and "?? widget.py" not in reassessment
     resume_ids = [_read_resume_id(call) for call in calls]
     assert resume_ids[0] == resume_ids[2] and resume_ids[1] == resume_ids[3] != resume_ids[0]
 
@@ -336,7 +349,13 @@ def test_reviewer_git_guard_and_refuses_non_git(tmp_path: Path, fake_agent: Fake
 
 
 def test_subagent_bypass_is_per_invocation_and_never_persisted(tmp_path: Path, fake_agent: FakeAgent) -> None:
-    root_dir, working_dir, topic_dir = _arrange_topic(tmp_path)
+    root_dir, working_dir, topic_dir = _arrange_topic(tmp_path, git_repository=False)
+    _run_git(working_dir, "init", "-q")
+    skill_path = root_dir / "skills/spawn-subagent/SKILL.md"
+    skill_path.parent.mkdir(parents=True)
+    skill_path.write_text("Subagent command templates")
+    standards_path = root_dir / "AGENTS.md"
+    standards_path.touch()
     actions = [{}, {"verdict": "reject", "feedback": "fix the widget\n"}]
     actions += [{}, {"verdict": "accept", "feedback": "accepted evidence\n"}]
     _script_actions(fake_agent, actions)
@@ -351,22 +370,33 @@ def test_subagent_bypass_is_per_invocation_and_never_persisted(tmp_path: Path, f
 
     assert exhausted.returncode == 1 and "budget of 1 cycles exhausted" in exhausted.stderr
     assert _read_manifest(root_dir)["subagent"] == {"cli": "agent", "model": "fake-subagent-model"}
-    cycle_one_calls = _read_turn_calls(fake_agent)
-    assert len(cycle_one_calls) == 2 and all("--force" in call["argv"][-1] for call in cycle_one_calls)
-    assert all("/spawn-subagent" in call["argv"][-1] for call in cycle_one_calls)
-    implementor_log_dir = root_dir / ".subagents" / TOPIC / "cycle-01" / "implementor"
-    reviewer_log_dir = root_dir / ".subagents" / TOPIC / "cycle-01" / "reviewer"
-    assert implementor_log_dir.is_dir() and reviewer_log_dir.is_dir()
-    assert str(implementor_log_dir) in cycle_one_calls[0]["argv"][-1]
-    assert str(reviewer_log_dir) in cycle_one_calls[1]["argv"][-1]
+    implementor, reviewer = [call["argv"][-1] for call in _read_turn_calls(fake_agent)]
+    assert "HEAD <unborn>" in reviewer
+    assert "Writers: bypass authorised" in implementor and "Audits: read-only" in implementor
+    assert "Writers:" not in reviewer
+    assert "Permissions: read-only" in reviewer and "bypass authorised" not in reviewer
+    for role, prompt in (("implementor", implementor), ("reviewer", reviewer)):
+        assert f"Read in order:\n{standards_path}\n{skill_path}\n{topic_dir / 'SPECIFICATIONS.md'}" in prompt
+        delegation = prompt.partition("Use /spawn-subagent")[2]
+        log_dir = root_dir / ".subagents" / TOPIC / "cycle-01" / role
+        assert "CLI: agent" in delegation and "Model: fake-subagent-model" in delegation
+        assert f"Workspace: {working_dir}" in delegation and f"Log directory: {log_dir}" in delegation
+        assert log_dir.is_dir() and "/reread-agents-md" in delegation and str(standards_path) in delegation
+        assert "agent -p" not in prompt and skill_path.read_text() not in prompt
 
+    skill_path.unlink()
+    for index in range(100):
+        (working_dir / f"{index:03d}-{'x' * 180}").touch()
     resumed = _invoke_cli(root_dir, "run", "--topic", TOPIC)
 
     assert resumed.returncode == 0, resumed.stderr
     assert f"accepted: topic {TOPIC} cycle 02 feedback" in resumed.stdout
     assert _read_manifest(root_dir)["subagent"] == {"cli": "agent", "model": "fake-subagent-model"}
-    calls = _read_turn_calls(fake_agent)
-    assert len(calls) == 4 and all("--force" not in call["argv"][-1] for call in calls[2:])
+    repair, review = [call["argv"][-1] for call in _read_turn_calls(fake_agent)[2:]]
+    assert "Writers: default" in repair and "Permissions: read-only" in review
+    for prompt in (repair, review):
+        assert "/spawn-subagent" in prompt and str(skill_path) not in prompt and "bypass authorised" not in prompt
+    assert "Truncated" in review and "git status --short --untracked-files=all" in review
     assert (root_dir / ".subagents" / TOPIC / "cycle-02" / "implementor").is_dir()
     assert (root_dir / ".subagents" / TOPIC / "cycle-02" / "reviewer").is_dir()
     assert not any("bypass" in key for key in _read_manifest(root_dir))

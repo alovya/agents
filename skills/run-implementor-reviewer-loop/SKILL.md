@@ -50,7 +50,19 @@ Never repeat configuration options once pinned; the runner refuses them as alrea
 - One native session per role lasts the whole topic, reused across cycles and retries. Each cycle streams and records attempts as `implement-NN.{jsonl,stderr.txt}` and `review-NN.{jsonl,stderr.txt}`. The implementor writes nothing inside the topic directory; the reviewer never edits the working tree.
 - The runner compares git status, `HEAD`, staged and unstaged diffs and the contents of non-ignored untracked files before and after review. If they differ, it prints the delta, leaves `next_turn` at `review`, exits 1 and never auto-reverts. Ask the operator to inspect and resolve the changes before retrying. Ignored caches do not trigger the guard.
 - Every review first writes concrete, numbered `REVIEWER_FEEDBACK.md`, then `verdict.json`: `accept` finishes, `reject` advances to the next cycle's implementor turn (stopping at `--max-cycles` rejections per invocation), and `blocked` pauses until `--resume-blocked`. Failed or invalid turns leave `next_turn` unchanged for a bare-rerun retry in the same session. There is no automatic timeout; cancellation kills the active process group.
-- Authorise bypass separately on each invocation with `--implementor-bypass-permissions`, `--reviewer-bypass-permissions` or `--subagent-bypass-permissions`. Never request bypass for a role using `pi` or an unconfigured subagent. A `pi` parent can still delegate to an authorised `agent` with bypass. All four CLIs receive the model verbatim.
+- Authorise bypass separately on each invocation with `--implementor-bypass-permissions`, `--reviewer-bypass-permissions` or `--subagent-bypass-permissions`. The last flag applies only to delegated writers. Never request bypass for a role using `pi` or an unconfigured subagent. A `pi` parent can still delegate to an authorised `agent` writer with bypass.
+
+## Role prompts and delegation
+
+Both roles and their subagents use `/reread-agents-md` to read `$AGENTS_REPO_ROOT/AGENTS.md` afresh and follow its engineering and testing standards. When present, the file comes first in each role’s reading list so CLIs that do not expand slash commands can read it directly.
+
+The implementor owns architecture, coupled changes, integration and final checks. It implements in cycle one and fixes or rebuts numbered findings with evidence in later cycles. Changes stay unstaged and uncommitted unless instructed otherwise.
+
+The reviewer receives `HEAD` and short git status including untracked files. If truncated, rerun `git status --short --untracked-files=all` before dividing the review. Check the candidate independently, use transcripts to diagnose mistakes, and cite unresolved findings by original cycle and sub-bullet.
+
+When delegation is configured, follow `/spawn-subagent` for shell commands, permissions, session reuse, logging and stream verification. The runner adds `$AGENTS_REPO_ROOT/skills/spawn-subagent/SKILL.md` to both reading lists when present and supplies the CLI, model, workspace, log directory and authorised modes.
+
+Writers own disjoint files. All audits are read-only. The reviewer chooses parallel audits by scope and collects all responses before giving feedback. If delegation fails, the implementor stops and reports the error; the reviewer returns `blocked`. Never substitute models or silently proceed solo.
 
 ## Handback
 
