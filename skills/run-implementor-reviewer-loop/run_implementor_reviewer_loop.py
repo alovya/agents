@@ -462,12 +462,21 @@ def run_session(topic_dir: Path, topic: dict, role_name: str, prompt: str, log_p
 REASSESSMENT_INSTRUCTIONS = """Read the archived blocker. The operator authorised reassessment, not a fix.
 Independently check the prerequisite and explain what changed. If still blocked, update the explanation."""
 
-IMPLEMENTOR_INSTRUCTIONS = """You are the implementor. Personally own architecture, coupled core edits,
-state, identity and recovery boundaries, integration and final verification. SPECIFICATIONS.md governs.
+IMPLEMENTOR_COMMON_INSTRUCTIONS = """SPECIFICATIONS.md governs.
 Preserve unrelated work. Write nothing in the topic directory. Leave changes uncommitted:
 do not stage, commit or push unless explicitly instructed.
 Inspect git status, git diff --stat and the actual changes, including new files. Verify the final
 candidate and report checks, results and residual risks. If blocked, explain the evidence and prerequisite."""
+
+IMPLEMENTOR_SOLO_INSTRUCTIONS = f"""You are the implementor. Personally own architecture, coupled core edits,
+state, identity and recovery boundaries, integration and final verification. {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
+
+IMPLEMENTOR_ORCHESTRATOR_INSTRUCTIONS = f"""You are the implementor and orchestrator. Personally own architecture,
+minimal-diff design, shared interface contracts, task decomposition, integration and final verification.
+Delegate almost all reading and writing to subagents instead of working solo in your own context.
+You should directly edit only small shared types, interfaces or schema definitions needed as a single source
+of truth before fan-out, plus tiny integration or conflict fixes. Do not perform bulk file reads or
+multi-file implementation edits yourself. {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
 
 REPAIR_INSTRUCTIONS = """Repair the rejected candidate. Verify every numbered finding from the latest
 REVIEWER_FEEDBACK.md against SPECIFICATIONS.md. Follow references back to the original findings.
@@ -508,15 +517,19 @@ def prepare_delegation(topic_dir: Path, topic: dict, role_name: str, bypass: boo
     subagent = topic["subagent"]
     if role_name == "implementor":
         assignment = f"""Writers: {"bypass authorised" if bypass else "default"}. Audits: read-only.
-Delegate discovery, focused tests, simplification, fixes and documentation. Give each writer
-exclusive files, a precise contract and focused checks. Run disjoint writing waves in parallel.
-Commission independent adversarial reviews. Wait for all children and resolve findings before
-final verification or returning. If delegation fails, stop and report the actual error."""
+Subagents are your primary workforce, not an optional helper. Run parallel waves:
+1. Discovery (read-only): map target subsystems and return exact file paths, symbols, line ranges and a minimal change plan. Do not re-read mapped subsystems yourself; open specific lines only to resolve an ambiguity or verify a failure.
+2. Contracts (optional, small): only when parallel writers share new or changed types, interfaces or schemas, define those compactly yourself first.
+3. Implementation, tests and docs (parallel writers): delegate ALL subsystem production code, focused tests, review-driven repairs, simplification/LOC reduction and documentation in disjoint parallel waves. Give each writer exclusive files, exact contracts, focused checks and an explicit minimal-diff / reuse-existing-code target.
+4. Independent adversarial audits (read-only) and trim: audit spec coverage, crash/recovery edge cases and unnecessary LOC or abstractions, then delegate targeted fixes and simplification before final verification.
+Wait for all children and resolve findings before final verification or returning. If delegation fails, stop and report the actual error."""
     else:
         assignment = f"""Permissions: read-only for all children. Never bypass.
 Fan out as many parallel read-only subagents as scope warrants, with no fixed count or ceiling.
 Split by subsystem, requirement, lifecycle or crash counterexample, invariant, AGENTS.md quality, test gap
 or transcript diagnosis. Include read-only triage of implementor logs in {subagent_dir(topic_dir, topic, "implementor")}.
+In transcript diagnosis, also flag wasted orchestrator context — such as bulk solo file reads or multi-file
+edits that should have been delegated — and specify concrete disjoint subagent waves for the next cycle.
 Share the candidate inventory, including new files. Collect all child responses and verify findings personally
 before writing REVIEWER_FEEDBACK.md or verdict.json. If delegation fails, report the actual error and return blocked."""
     return f"""Use /spawn-subagent via the shell CLI, never the built-in Task tool or its model allowlist.
@@ -567,8 +580,9 @@ def build_prompt(topic_dir: Path, topic: dict, role_name: str, subagent_bypass: 
         "Read in order:\n" + "\n".join(map(str, read_paths)),
     ]
     if role_name == "implementor":
+        instructions = IMPLEMENTOR_ORCHESTRATOR_INSTRUCTIONS if topic["subagent"] else IMPLEMENTOR_SOLO_INSTRUCTIONS
         task = "Implement the full specification. Do not stop at planning." if number == 1 else REPAIR_INSTRUCTIONS
-        prompt_parts.extend([IMPLEMENTOR_INSTRUCTIONS, f"Cycle {number}: {task}"])
+        prompt_parts.extend([instructions, f"Cycle {number}: {task}"])
     else:
         prompt_parts.extend([REVIEWER_INSTRUCTIONS, describe_candidate(Path(topic["working_dir"]))])
     if topic["blocker_attempt"]:
