@@ -46,7 +46,7 @@ Require exit status zero and a completed response before using the output (for e
 
 If a subagent fails to launch or exits with an error, inspect `"$log_path.stderr.txt"`, fix the invocation or retry transient failures until it launches cleanly; never substitute another model or silently fall back to working solo. Only stop and report an error if the CLI or requested model is genuinely unavailable.
 
-Extract only the final answer. Leave token and cost accounting in the logs unless explicitly requested. Pick the matching filter:
+Extract only the final answer and wall-clock duration. Leave token and cost accounting in the logs unless explicitly requested. Pick the matching filter:
 
 ```bash
 jq -r 'select(.type == "result") | .result' "$log_path.stdout.jsonl"

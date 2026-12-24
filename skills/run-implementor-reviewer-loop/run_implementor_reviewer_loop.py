@@ -552,6 +552,7 @@ Reuse sessions only for compatible roles, including retries and repair cycles.
 Give children the specification and scope. Direct them to use /reread-agents-md ({topic_dir.parent.parent / "AGENTS.md"})
 and follow its standards without copying the file into their prompts.
 Forbid nested delegation. Request compact factual evidence. Avoid polling loops and concurrent full suites.
+Track each child's wall-clock duration, balance parallel waves evenly and minimise total wall-clock time without weakening verification.
 Verify each child's stream and model per /spawn-subagent. No model substitution or silent solo fallback."""
 
 

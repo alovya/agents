@@ -391,6 +391,7 @@ def test_subagent_bypass_is_per_invocation_and_never_persisted(tmp_path: Path, f
         assert "CLI: agent" in delegation and "Model: fake-subagent-model" in delegation
         assert f"Workspace: {working_dir}" in delegation and f"Log directory: {log_dir}" in delegation
         assert log_dir.is_dir() and "/reread-agents-md" in delegation and str(standards_path) in delegation
+        assert "wall-clock duration" in delegation and "balance parallel waves evenly" in delegation
         assert "agent -p" not in prompt and skill_path.read_text() not in prompt
 
     skill_path.unlink()
