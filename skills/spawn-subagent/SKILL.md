@@ -49,6 +49,7 @@ If a subagent fails to launch or exits with an error, inspect `"$log_path.stderr
 Extract only the final answer and wall-clock duration. Leave token and cost accounting in the logs unless explicitly requested. Pick the matching filter:
 
 ```bash
+jq -sr 'map(select(.type == "assistant" and (.message.content | any(.type == "text")))) | last.message.content[] | select(.type == "text").text' "$log_path.stdout.jsonl"
 jq -r 'select(.type == "result") | .result' "$log_path.stdout.jsonl"
 jq -sr 'map(select(.type == "message_end" and .message.role == "assistant")) | last.message.content[] | select(.type == "text").text' "$log_path.stdout.jsonl"
 jq -sr 'map(select(.type == "item.completed" and .item.type == "agent_message")) | last.item.text' "$log_path.stdout.jsonl"

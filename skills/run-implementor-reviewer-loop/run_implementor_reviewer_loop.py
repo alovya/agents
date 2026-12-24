@@ -480,8 +480,10 @@ multi-file implementation edits yourself. {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
 
 REPAIR_INSTRUCTIONS = """Repair the rejected candidate. Verify every numbered finding from the latest
 REVIEWER_FEEDBACK.md against SPECIFICATIONS.md. Follow references back to the original findings.
-Fix every substantiated issue without weakening invariants. Explicitly rebut disputed findings
-with concrete evidence. Re-run focused then full verification on the integrated changes."""
+Fix every substantiated issue without weakening invariants, and sweep the entire defect class across
+all sibling readers, validators, callers and tests rather than patching only the cited file:line.
+Explicitly rebut disputed findings with concrete evidence. Re-run focused then full verification on
+the integrated changes."""
 
 REVIEWER_COMMON_INSTRUCTIONS = """Review staged, unstaged and untracked files against SPECIFICATIONS.md requirement by requirement.
 Check prior findings, code and test quality against AGENTS.md, correctness, security and edge cases.
@@ -506,7 +508,9 @@ Number feedback and sub-bullets (1, 1.1, 1.2, 2). For unresolved or partial fixe
 directly; do not restate the finding or chain citations through intermediate reviews.
 
 Write only the listed topic outputs. Write REVIEWER_FEEDBACK.md first, then one JSON object to verdict.json:
-- {"verdict":"reject"}: give immediately actionable corrections and checks for substantiated defects.
+- {"verdict":"reject"}: report every substantiated blocking defect found on this candidate in one
+  consolidated REVIEWER_FEEDBACK.md — never stop after verifying one or two defects to issue a partial
+  rejection. Give immediately actionable corrections and checks.
 - {"verdict":"blocked"}: identify the external prerequisite, actual error, impact and operator action.
 - {"verdict":"accept"}: only after independently verifying every requirement. Incomplete verification or
   unavailable required tools preclude acceptance. Give a self-contained handback with changes, checks and limitations."""
@@ -540,7 +544,7 @@ Wait for all children and resolve findings before final verification or returnin
 Subagents are your primary audit workforce, not an optional helper. Run parallel read-only waves first:
 1. Parallel subsystem, spec, quality and test audits: fan out as many parallel read-only subagents as scope warrants, with no fixed count or ceiling. Split by subsystem, requirement, lifecycle or crash counterexample, invariant, AGENTS.md quality / LOC bloat, and test gaps. Share the candidate inventory, including new files. Have each audit child return all substantiated defects in its scope compactly rather than capping it to a single finding.
 2. Parallel transcript triage: delegate reading raw implementor logs (implement-*.jsonl, stderr) and subagent logs in {subagent_dir(topic_dir, topic, "implementor")} to read-only subagent(s). Require them to return compact diagnostic findings, including wasted orchestrator context — such as bulk solo file reads or multi-file edits that should have been delegated — serial bottlenecks or uneven waves, and concrete balanced disjoint subagent waves for the next cycle.
-3. Personal verification: do not pull raw transcripts or whole subsystems into your own context. Collect all child responses, personally verify every substantiated finding at the exact source file:line (discarding unverified claims), run targeted independent probes, then write REVIEWER_FEEDBACK.md and verdict.json.
+3. Personal verification: do not pull raw transcripts or whole subsystems into your own context. Read every audit child's complete final answer without slicing or truncating it, deduplicate all candidate defects across children, personally verify every substantiated finding at the exact source file:line (discarding unverified claims), run targeted independent probes, then write every verified blocking defect into REVIEWER_FEEDBACK.md and verdict.json.
 If delegation fails, report the actual error and return blocked."""
     return f"""Use /spawn-subagent via the shell CLI, never the built-in Task tool or its model allowlist.
 CLI: {subagent["cli"]}
