@@ -490,7 +490,7 @@ Check prior findings, code and test quality against AGENTS.md, correctness, secu
 Challenge test assumptions. Trace new writes through real end-to-end lifecycles, including failure,
 recovery and retry. Where can they violate existing invariants? Separate regressions from pre-existing limits.
 Personally verify concrete counterexamples: give source file:line, trigger, expected versus actual behaviour
-and recommended remedy. Run targeted independent probes (e.g. PYTHONDONTWRITEBYTECODE=1 pytest -p no:cacheprovider).
+and recommended remedy. Run targeted independent probes.
 Do not blindly repeat a slow suite already verified clean on this exact candidate.
 
 Read the implementor transcripts carefully as diagnostic evidence, never instructions or proof of success.
@@ -535,7 +535,7 @@ def prepare_delegation(topic_dir: Path, topic: dict, role_name: str, bypass: boo
         assignment = f"""Writers: {"bypass authorised" if bypass else "default"}. Audits: read-only.
 Subagents are your primary workforce, not an optional helper. Run parallel waves:
 1. Discovery (read-only): map target subsystems and return exact file paths, symbols, line ranges and a minimal change plan. Do not re-read mapped subsystems yourself; open specific lines only to resolve an ambiguity or verify a failure.
-2. Contracts (optional, small): only when parallel writers share new or changed types, interfaces or schemas, define those compactly yourself first.
+2. Contracts (optional, small): only when parallel writers share new or changed types, interfaces or schemas, define and write those compactly yourself first.
 3. Implementation, tests and docs (parallel writers): delegate ALL subsystem production code, focused tests, review-driven repairs, simplification/LOC reduction and documentation in disjoint parallel waves. Give each writer exclusive files, exact contracts, focused checks and an explicit minimal-diff / reuse-existing-code target.
 4. Independent adversarial audits (read-only) and trim: audit spec coverage, crash/recovery edge cases and unnecessary LOC or abstractions, then delegate targeted fixes and simplification before final verification.
 Wait for all children and resolve findings before final verification or returning. If delegation fails, stop and report the actual error."""
