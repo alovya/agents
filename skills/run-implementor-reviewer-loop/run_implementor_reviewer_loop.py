@@ -559,7 +559,7 @@ Give children the specification and scope. Direct them to use /reread-agents-md 
 and follow its standards without copying the file into their prompts.
 Forbid nested delegation. Request compact factual evidence. Avoid polling loops and concurrent full suites.
 Track each child's wall-clock duration, balance parallel waves evenly and minimise total wall-clock time without weakening verification.
-Set per-call seconds-based timeouts for every subagent; on expiry, stop its process group, preserve logs, and investigate how to relaunch it without timing out again.
+Set per-call seconds-based timeouts for every subagent, no greater than 600 seconds; on expiry, stop its process group, preserve logs, and investigate how to relaunch it without timing out again - consider splitting into more granular subagents if the scope is too large.
 Verify each child's stream and model per /spawn-subagent. No model substitution or silent solo fallback."""
 
 
