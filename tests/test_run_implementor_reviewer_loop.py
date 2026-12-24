@@ -384,6 +384,7 @@ def test_subagent_bypass_is_per_invocation_and_never_persisted(tmp_path: Path, f
     assert "do not pull raw transcripts or whole subsystems into your own context" in reviewer
     assert "all substantiated defects in its scope" in reviewer
     assert "wasted orchestrator context" in reviewer and "serial bottlenecks or uneven waves" in reviewer
+    assert "treat material code or test bloat and AGENTS.md violations as blocking" in reviewer
     for role, prompt in (("implementor", implementor), ("reviewer", reviewer)):
         assert f"Read in order:\n{standards_path}\n{skill_path}\n{topic_dir / 'SPECIFICATIONS.md'}" in prompt
         delegation = prompt.partition("Use /spawn-subagent")[2]

@@ -497,8 +497,10 @@ and check results in the transcripts to diagnose what prevented progress. Explai
 next time, leaving as few unnecessary decisions as possible. Never cite raw transcript paths or line numbers:
 the next implementor cannot access them. Describe the mistake directly.
 
-Be pedantic about bugs, regressions, missing work and non-blocking AGENTS.md nits. Lead each rejection with
-the most important issues; keep nits separate. If the direction cannot meet the specification or AGENTS.md,
+Be pedantic about bugs, regressions, missing work, AGENTS.md violations and unnecessary LOC, duplication,
+over-abstraction or redundant tests — treat material code or test bloat and AGENTS.md violations as blocking
+defects, not non-blocking nits. Lead each rejection with the most important issues; keep minor nits separate.
+If the direction cannot meet the specification or AGENTS.md,
 strongly prefer recommending a rewrite from scratch over patching a poor base, unless already recommended before.
 Number feedback and sub-bullets (1, 1.1, 1.2, 2). For unresolved or partial fixes, cite the original cycle and sub-bullet
 directly; do not restate the finding or chain citations through intermediate reviews.
