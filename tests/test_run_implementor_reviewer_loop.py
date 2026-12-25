@@ -212,8 +212,8 @@ def test_happy_path_implement_then_accept_then_refuses_rerun(tmp_path: Path, fak
     assert {path.name for path in feedback_path.parent.iterdir()} == expected_names
     solo_prompts = [call["argv"][-1] for call in _read_turn_calls(fake_agent)]
     assert len(solo_prompts) == 2 and all("/spawn-subagent" not in prompt for prompt in solo_prompts)
-    assert "coupled core edits" in solo_prompts[0] and "orchestrator" not in solo_prompts[0]
-    assert "review orchestrator" not in solo_prompts[1]
+    assert "Please implement SPECIFICATIONS.md" in solo_prompts[0] and "orchestrate" not in solo_prompts[0]
+    assert "Please conduct an independent adversarial review" in solo_prompts[1] and "orchestrate" not in solo_prompts[1]
     assert not (root_dir / ".subagents").exists()
     manifest = _read_manifest(root_dir)
     assert (manifest["next_turn"], manifest["current_cycle"]) == ("accepted", 1)
@@ -254,8 +254,9 @@ def test_reject_loop_feedback_sessions_and_max_cycles(tmp_path: Path, fake_agent
     for prompt in (initial, review, repair, reassessment):
         assert f"Read in order:\n{standards_path}\n{topic_dir / 'SPECIFICATIONS.md'}" in prompt
         assert "/reread-agents-md" in prompt and standards_path.read_text() not in prompt
-    assert "Do not stop at planning." in initial and "Do not stop at planning." not in repair
-    assert "numbered finding" in repair and "rebut" in repair and "sweep the entire defect class" in repair
+    assert "Do not stop at design/architecture/planning." in initial
+    assert "Do not stop at design/architecture/planning." not in repair
+    assert "Address the feedback in REVIEWER_FEEDBACK.md." in repair
     assert head in review and "?? widget.py" in review
     assert "?? repair.py" in reassessment and "?? widget.py" not in reassessment
     resume_ids = [_read_resume_id(call) for call in calls]
@@ -374,18 +375,18 @@ def test_subagent_bypass_is_per_invocation_and_never_persisted(tmp_path: Path, f
     assert _read_manifest(root_dir)["subagent"] == {"cli": "agent", "model": "fake-subagent-model"}
     implementor, reviewer = [call["argv"][-1] for call in _read_turn_calls(fake_agent)]
     assert "HEAD <unborn>" in reviewer
-    assert "Writers: bypass authorised" in implementor and "Audits: read-only" in implementor
-    assert "implementor and orchestrator" in implementor and "coupled core edits" not in implementor
-    assert "small shared types, interfaces or schema definitions" in implementor
-    assert "delegate ALL subsystem production code" in implementor
-    assert "Writers:" not in reviewer
+    assert "Writer: bypass authorised" in implementor
+    assert "Please orchestrate the implementation" in implementor
+    assert "single persistent subagent session" in implementor
+    assert "Avoid spawning multiple or parallel subagents." in implementor
+    assert "wave" not in implementor.lower()
+    assert "Writer:" not in reviewer
     assert "Permissions: read-only" in reviewer and "bypass authorised" not in reviewer
-    assert "review orchestrator" in reviewer and "raw transcript triage" in reviewer
-    assert "do not pull raw transcripts or whole subsystems into your own context" in reviewer
-    assert "all substantiated defects in its scope" in reviewer
-    assert "without slicing or truncating" in reviewer and "partial\n  rejection" in reviewer
-    assert "wasted orchestrator context" in reviewer and "serial bottlenecks or uneven waves" in reviewer
-    assert "treat material code or test bloat and AGENTS.md violations as blocking" in reviewer
+    assert "Please orchestrate an independent adversarial review" in reviewer
+    assert "single persistent read-only subagent session" in reviewer
+    assert "Avoid spawning multiple or parallel subagents." in reviewer
+    assert "all substantiated blocking defects" in reviewer
+    assert "wave" not in reviewer.lower()
     for role, prompt in (("implementor", implementor), ("reviewer", reviewer)):
         assert f"Read in order:\n{standards_path}\n{skill_path}\n{topic_dir / 'SPECIFICATIONS.md'}" in prompt
         delegation = prompt.partition("Use /spawn-subagent")[2]
@@ -393,8 +394,7 @@ def test_subagent_bypass_is_per_invocation_and_never_persisted(tmp_path: Path, f
         assert "CLI: agent" in delegation and "Model: fake-subagent-model" in delegation
         assert f"Workspace: {working_dir}" in delegation and f"Log directory: {log_dir}" in delegation
         assert log_dir.is_dir() and "/reread-agents-md" in delegation and str(standards_path) in delegation
-        assert "wall-clock duration" in delegation and "balance parallel waves evenly" in delegation
-        assert "per-call seconds-based timeouts" in delegation
+        assert "wall-clock duration" in delegation and "per-call seconds-based timeouts" in delegation
         assert "agent -p" not in prompt and skill_path.read_text() not in prompt
 
     skill_path.unlink()
@@ -406,7 +406,7 @@ def test_subagent_bypass_is_per_invocation_and_never_persisted(tmp_path: Path, f
     assert f"accepted: topic {TOPIC} cycle 02 feedback" in resumed.stdout
     assert _read_manifest(root_dir)["subagent"] == {"cli": "agent", "model": "fake-subagent-model"}
     repair, review = [call["argv"][-1] for call in _read_turn_calls(fake_agent)[2:]]
-    assert "Writers: default" in repair and "Permissions: read-only" in review
+    assert "Writer: default" in repair and "Permissions: read-only" in review
     for prompt in (repair, review):
         assert "/spawn-subagent" in prompt and str(skill_path) not in prompt and "bypass authorised" not in prompt
     assert "Truncated" in review and "git status --short --untracked-files=all" in review
