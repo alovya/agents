@@ -490,6 +490,13 @@ Delegate almost all bulk reading — diff inspection, codebase/test audits, and 
 {REVIEWER_COMMON_INSTRUCTIONS}"""
 
 
+SUBAGENT_HOUSE_RULES = """- Give a very detailed prompt to the subagent: load-bearing template code and/or tests, commands to run, how to reason about the codebase subsection it is working in, etc; leave as little decision making to the subagent as you can. If the subagent fails to achieve its task to the standard you expect, it is your failure, not the subagent's. Adapt your prompt accordingly.
+- Track the subagent's wall-clock duration and minimise total wall-clock time without weakening {quality_scope} quality. Set per-call seconds-based timeouts for every subagent call - no greater than 600 seconds - and if the subagent expires, stop its process group, preserve logs, and investigate how to adapt the prompt such that it will not time out again.
+- Direct it to use /reread-agents-md ({agents_md_path}).
+- Forbid nested delegation.
+- Avoid polling loops."""
+
+
 def prepare_delegation(topic_dir: Path, topic: dict, role_name: str, bypass: bool) -> str:
     log_dir = subagent_dir(topic_dir, topic, role_name)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -497,24 +504,18 @@ def prepare_delegation(topic_dir: Path, topic: dict, role_name: str, bypass: boo
     agents_md_path = topic_dir.parent.parent / "AGENTS.md"
     if role_name == "implementor":
         mode_line = f'Writer: {"bypass authorised" if bypass else "default"}.'
+        house_rules = SUBAGENT_HOUSE_RULES.format(agents_md_path=agents_md_path, quality_scope="work")
         body = f"""Create and reuse a single persistent subagent session. Avoid spawning multiple or parallel subagents. **Your persistent subagent is your primary workforce, not an optional helper.** Delegate as much work to it as possible, but obviously save difficult design/architecture work for yourself. Some house rules:
 
-- Direct it to use /reread-agents-md ({agents_md_path}).
-- Forbid nested delegation.
-- Avoid polling loops.
-- Track the subagent's wall-clock duration and minimise total wall-clock time without weakening work quality.
-- Set per-call seconds-based timeouts for every subagent call, no greater than 600 seconds; on expiry, stop its process group, preserve logs, and investigate how to resume it with a narrower prompt that will avoid timing out again."""
+{house_rules}"""
     else:
         mode_line = "Permissions: read-only. Never bypass."
         implementor_log_dir = subagent_dir(topic_dir, topic, "implementor")
+        house_rules = SUBAGENT_HOUSE_RULES.format(agents_md_path=agents_md_path, quality_scope="review")
         body = f"""Create and reuse a single persistent read-only subagent session. Avoid spawning multiple or parallel subagents. **Your persistent subagent is your primary audit workforce, not an optional helper.** Delegate as much reading, auditing and transcript triage (including implement-*.jsonl, stderr and subagent logs in {implementor_log_dir}) to it as possible, and save judgement and final verification for yourself. Some house rules:
 
 - Prefix each turn with: "Independent read-only review. No file edits, git changes or delegation."
-- Direct it to use /reread-agents-md ({agents_md_path}).
-- Forbid nested delegation.
-- Avoid polling loops.
-- Track the subagent's wall-clock duration and minimise total wall-clock time without weakening review quality.
-- Set per-call seconds-based timeouts for every subagent call, no greater than 600 seconds; on expiry, stop its process group, preserve logs, and investigate how to resume it with a narrower prompt that will avoid timing out again."""
+{house_rules}"""
     return f"""Use /spawn-subagent via the shell CLI, never the built-in Task tool or its model allowlist.
 CLI: {subagent["cli"]}
 Model: {subagent["model"]}
