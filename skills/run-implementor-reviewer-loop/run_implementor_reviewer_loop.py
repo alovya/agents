@@ -469,13 +469,15 @@ Do not write to the topic directory."""
 IMPLEMENTOR_SOLO_INSTRUCTIONS = f"""Please implement SPECIFICATIONS.md in the working directory.
 {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
 
-IMPLEMENTOR_ORCHESTRATOR_INSTRUCTIONS = f"""Please orchestrate the implementation of SPECIFICATIONS.md in the working directory using a single persistent subagent. Do an initial light-touch read of the working director yourself first, as you are responsible for detailed design, architecture and the implementation plan, whereas other work you should delegate to the subagent as (potentially multiple) read/write calls.
+IMPLEMENTOR_ORCHESTRATOR_INSTRUCTIONS = f"""Please implement SPECIFICATIONS.md in the working directory. You are responsible for detailed design, architecture and the implementation plan, but you also have access to a subagent which you should try delegate to as much as possible for anything else: essentially, do difficult or high-risk tasks yourself, but delegate easier or simpler tasks to the subagent.
+
 {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
 
 REPAIR_INSTRUCTIONS = "Address the feedback in REVIEWER_FEEDBACK.md."
 
-REVIEWER_COMMON_INSTRUCTIONS = """Inspect the implementor's transcripts as diagnostic evidence to call out mistakes in reasoning or process — describe them directly without citing raw transcript paths or line numbers.
-Number your findings (1, 1.1, 2) and lead with blocking issues. Never restate unresolved findings from earlier cycles - cite the original cycle and number directly.
+REVIEWER_TRANSCRIPT_INSTRUCTIONS = "Inspect the implementor's transcripts as diagnostic evidence to call out mistakes in reasoning or process — describe them directly without citing raw transcript paths or line numbers."
+
+REVIEWER_OUTPUT_INSTRUCTIONS = """Number your findings (1, 1.1, 2) and lead with blocking issues. Never restate unresolved findings from earlier cycles - cite the original cycle and number directly.
 
 Write only the listed topic outputs. Write REVIEWER_FEEDBACK.md first, then one JSON object to verdict.json:
 - {"verdict":"reject"}: report all substantiated blocking defects in one consolidated REVIEWER_FEEDBACK.md with actionable fixes.
@@ -483,14 +485,16 @@ Write only the listed topic outputs. Write REVIEWER_FEEDBACK.md first, then one 
 - {"verdict":"accept"}: only after verifying every requirement; give a self-contained handback with changes, checks and limitations."""
 
 REVIEWER_SOLO_INSTRUCTIONS = f"""Please conduct an independent adversarial review of the changes in the working directory against SPECIFICATIONS.md and AGENTS.md. Do not edit the working tree or change git state.
-{REVIEWER_COMMON_INSTRUCTIONS}"""
+{REVIEWER_TRANSCRIPT_INSTRUCTIONS}
+{REVIEWER_OUTPUT_INSTRUCTIONS}"""
 
-REVIEWER_ORCHESTRATOR_INSTRUCTIONS = f"""Please orchestrate an independent adversarial review of the changes in the working directory to ensure they meet the rules or requirements in SPECIFICATIONS.md and AGENTS.md. Do not edit the working tree or change git state.
-Do an initial light-touch review yourself to identify the load-bearing/highest-risk review areas, and save overall judgement, verification of key findings, and writing the final review for yourself too, but otherwise delegate all other work — e.g. diff inspection, codebase/test audits, verification checks, implementor transcript triage, etc — to a single persistent read-only subagent, via (potentially multiple) targeted/scoped read-only calls.
-{REVIEWER_COMMON_INSTRUCTIONS}"""
+REVIEWER_ORCHESTRATOR_INSTRUCTIONS = f"""Please carry out an independent, adversarial review of the changes in the working directory to ensure they meet the rules or requirements in SPECIFICATIONS.md and AGENTS.md. You have access to a subagent which you should try to use as much as possible: essentially, do the hardest parts of the review yourself to identify the load-bearing/highest-risk review areas, but delegate easier or simpler tasks to the subagent.
+{REVIEWER_TRANSCRIPT_INSTRUCTIONS}
+Save overall judgement, verification of key findings, and writing the final review for yourself.
+{REVIEWER_OUTPUT_INSTRUCTIONS}"""
 
 
-SUBAGENT_HOUSE_RULES = """- Give a very detailed and explicit prompt to the subagent, **leave as little decision-making to it as possible**: how to reason about the codebase subsection it is working in, invariants (including negative/edge cases), each and every file to interact with, detailed code and/or tests, commands to run, etc.
+SUBAGENT_HOUSE_RULES = """- Give a very detailed and explicit prompt to the subagent on what it should do and what it should report back; **leave as little decision-making to it as possible and ensure it reports back with all the details you need to know about**: how to reason about the codebase subsection it is working in, invariants (including negative/edge cases), each and every file to interact with, detailed code and/or tests, commands to run, etc.
 - Once the subagent is done working, inspect its diff or findings; if it falls short of the quality or rigour you expect, it is your failure, not the subagent's — improve your next prompt to it accordingly.
 - Track the subagent's wall-clock duration and minimise total wall-clock time without weakening {quality_scope} quality. Set per-call seconds-based timeouts for every subagent call - no greater than 600 seconds - and if the subagent expires, stop its process group, preserve logs, and investigate how to adapt the prompt such that it will not time out again.
 - Direct it to use /reread-agents-md ({agents_md_path}).
@@ -506,14 +510,13 @@ def prepare_delegation(topic_dir: Path, topic: dict, role_name: str, bypass: boo
     if role_name == "implementor":
         mode_line = f'Writer: {"bypass authorised" if bypass else "default"}.'
         house_rules = SUBAGENT_HOUSE_RULES.format(agents_md_path=agents_md_path, quality_scope="work")
-        body = f"""Create and reuse a single persistent subagent session. Avoid spawning multiple or parallel subagents. **Your persistent subagent is your primary workforce, not an optional helper.** Some house rules:
+        body = f"""Create and reuse a single persistent subagent session. Avoid spawning multiple or parallel subagents. **Your persistent subagent is a primary workforce, not an optional helper.** Some house rules:
 
 {house_rules}"""
     else:
         mode_line = "Permissions: read-only. Never bypass."
-        implementor_log_dir = subagent_dir(topic_dir, topic, "implementor")
         house_rules = SUBAGENT_HOUSE_RULES.format(agents_md_path=agents_md_path, quality_scope="review")
-        body = f"""Create and reuse a single persistent read-only subagent session. Avoid spawning multiple or parallel subagents. **Your persistent subagent is your primary audit workforce, not an optional helper.** Some house rules:
+        body = f"""Create and reuse a single persistent read-only subagent session. Avoid spawning multiple or parallel subagents. **Your persistent subagent is a primary audit workforce, not an optional helper.** Some house rules:
 
 - Prefix each turn with: "Independent read-only review. No file edits, git changes or delegation."
 {house_rules}"""
