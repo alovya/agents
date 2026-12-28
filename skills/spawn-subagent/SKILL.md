@@ -31,12 +31,13 @@ Reuse the ID only for compatible roles in the same workspace. Never convert an `
 | `codex` | `codex exec --json <mode> --model "$model" "$prompt"` | `codex exec --json <mode> --model "$model" resume "$id" "$prompt"` |
 | `claude` | `claude -p --verbose --output-format stream-json <mode> --model "$model" --session-id "$id" "$prompt"` | `claude -p --verbose --output-format stream-json <mode> --model "$model" --resume "$id" "$prompt"` |
 
-Use the caller’s `log_dir` or the default below. If using the default and `AGENTS_REPO_ROOT` is unset or empty, stop and ask for it. Choose a unique `topic` per worker and a fresh log path for every turn, including resumes.
+Use the caller’s `log_dir` or the default below. If using the default and `AGENTS_REPO_ROOT` is unset or empty, stop and ask for it. Choose a unique `topic` per worker and a fresh log path for every turn, including resumes. Write the prompt to `"$log_path.prompt.md"` (e.g. via a quoted heredoc) and pass `prompt=$(cat "$log_path.prompt.md")` rather than stuffing multi-line prompts or code blocks into an inline CLI string.
 
 ```bash
 log_dir="${log_dir:-$AGENTS_REPO_ROOT/.subagents}"
 mkdir -p "$log_dir"
 log_path="$log_dir/$(date -u +%Y-%m-%d-%H%M%S)-$topic"
+prompt=$(cat "$log_path.prompt.md")
 <command> > "$log_path.stdout.jsonl" 2> "$log_path.stderr.txt"
 ```
 
