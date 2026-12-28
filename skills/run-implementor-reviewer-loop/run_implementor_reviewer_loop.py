@@ -490,7 +490,7 @@ Do an initial light-touch review yourself to identify the load-bearing/highest-r
 {REVIEWER_COMMON_INSTRUCTIONS}"""
 
 
-SUBAGENT_HOUSE_RULES = """- Give a very detailed and explicit prompt to the subagent, **leave as little decision-making to it as possible**: how to reason about the codebase subsection it is working in, invariants (including negative/edge cases), each and every file to interact with, load-bearing template code and/or tests, commands to run, etc.
+SUBAGENT_HOUSE_RULES = """- Give a very detailed and explicit prompt to the subagent, **leave as little decision-making to it as possible**: how to reason about the codebase subsection it is working in, invariants (including negative/edge cases), each and every file to interact with, detailed code and/or tests, commands to run, etc.
 - Once the subagent is done working, inspect its diff or findings; if it falls short of the quality or rigour you expect, it is your failure, not the subagent's — improve your next prompt to it accordingly.
 - Track the subagent's wall-clock duration and minimise total wall-clock time without weakening {quality_scope} quality. Set per-call seconds-based timeouts for every subagent call - no greater than 600 seconds - and if the subagent expires, stop its process group, preserve logs, and investigate how to adapt the prompt such that it will not time out again.
 - Direct it to use /reread-agents-md ({agents_md_path}).
