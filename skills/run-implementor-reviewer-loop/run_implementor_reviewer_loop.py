@@ -462,14 +462,14 @@ def run_session(topic_dir: Path, topic: dict, role_name: str, prompt: str, log_p
 REASSESSMENT_INSTRUCTIONS = """Read the archived blocker. The operator authorised reassessment, not a fix.
 Independently check the prerequisite and explain what changed. If still blocked, update the explanation."""
 
-IMPLEMENTOR_COMMON_INSTRUCTIONS = """Please note that your implementation will be handed for review to a reviewer over several implementor-reviewer cycles: expect feedback on your implementation to address.
+IMPLEMENTOR_COMMON_INSTRUCTIONS = """Please note that your implementation will be handed for review to a reviewer over several implementor-reviewer cycles, so expect feedback on your implementation to address.
 Leave changes uncommitted: do not stage, commit, rebase or push unless explicitly instructed.
 Do not write to the topic directory."""
 
 IMPLEMENTOR_SOLO_INSTRUCTIONS = f"""Please implement SPECIFICATIONS.md in the working directory.
 {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
 
-IMPLEMENTOR_ORCHESTRATOR_INSTRUCTIONS = f"""Please orchestrate the implementation of SPECIFICATIONS.md in the working directory. You are responsible for the detailed design/architecture and implementation plan, but you should delegate work such as reading, writing, command-running, testing, etc, to a single persistent subagent; limit the amount of such work you do yourself.
+IMPLEMENTOR_ORCHESTRATOR_INSTRUCTIONS = f"""Please orchestrate the implementation of SPECIFICATIONS.md in the working directory using a single persistent subagent. You are responsible for the detailed design/architecture and implementation plan, whereas other work you should delegate to the subagent as (potentially multiple) read/write calls.
 {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
 
 REPAIR_INSTRUCTIONS = "Address the feedback in REVIEWER_FEEDBACK.md."
@@ -486,7 +486,7 @@ REVIEWER_SOLO_INSTRUCTIONS = f"""Please conduct an independent adversarial revie
 {REVIEWER_COMMON_INSTRUCTIONS}"""
 
 REVIEWER_ORCHESTRATOR_INSTRUCTIONS = f"""Please orchestrate an independent adversarial review of the changes in the working directory to ensure they meet the rules or requirements in SPECIFICATIONS.md and AGENTS.md. Do not edit the working tree or change git state.
-Do an initial light-touch review yourself to identify the load-bearing/highest-risk review areas, but otherwise delegate as much bulk reading as you can — diff inspection, codebase/test audits, verification checks, implementor transcript triage, etc — to a single persistent read-only subagent, via (potentially multiple) targeted/scoped read-only audits. Save overall judgement, verification of key findings, and writing the final review for yourself.
+Do an initial light-touch review yourself to identify the load-bearing/highest-risk review areas, and save overall judgement, verification of key findings, and writing the final review for yourself too, but otherwise delegate all other work — e.g. diff inspection, codebase/test audits, verification checks, implementor transcript triage, etc — to a single persistent read-only subagent, via (potentially multiple) targeted/scoped read-only calls.
 {REVIEWER_COMMON_INSTRUCTIONS}"""
 
 
@@ -506,14 +506,14 @@ def prepare_delegation(topic_dir: Path, topic: dict, role_name: str, bypass: boo
     if role_name == "implementor":
         mode_line = f'Writer: {"bypass authorised" if bypass else "default"}.'
         house_rules = SUBAGENT_HOUSE_RULES.format(agents_md_path=agents_md_path, quality_scope="work")
-        body = f"""Create and reuse a single persistent subagent session. Avoid spawning multiple or parallel subagents. **Your persistent subagent is your primary workforce, not an optional helper.** Delegate as much work to it as possible, but obviously save difficult design/architecture work for yourself. Some house rules:
+        body = f"""Create and reuse a single persistent subagent session. Avoid spawning multiple or parallel subagents. **Your persistent subagent is your primary workforce, not an optional helper.** Some house rules:
 
 {house_rules}"""
     else:
         mode_line = "Permissions: read-only. Never bypass."
         implementor_log_dir = subagent_dir(topic_dir, topic, "implementor")
         house_rules = SUBAGENT_HOUSE_RULES.format(agents_md_path=agents_md_path, quality_scope="review")
-        body = f"""Create and reuse a single persistent read-only subagent session. Avoid spawning multiple or parallel subagents. **Your persistent subagent is your primary audit workforce, not an optional helper.** Delegate as much reading, auditing and transcript triage (including implement-*.jsonl, stderr and subagent logs in {implementor_log_dir}) to it as possible, and save judgement and final verification for yourself. Some house rules:
+        body = f"""Create and reuse a single persistent read-only subagent session. Avoid spawning multiple or parallel subagents. **Your persistent subagent is your primary audit workforce, not an optional helper.** Some house rules:
 
 - Prefix each turn with: "Independent read-only review. No file edits, git changes or delegation."
 {house_rules}"""
