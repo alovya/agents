@@ -485,8 +485,8 @@ Write only the listed topic outputs. Write REVIEWER_FEEDBACK.md first, then one 
 REVIEWER_SOLO_INSTRUCTIONS = f"""Please conduct an independent adversarial review of the changes in the working directory against SPECIFICATIONS.md and AGENTS.md. Do not edit the working tree or change git state.
 {REVIEWER_COMMON_INSTRUCTIONS}"""
 
-REVIEWER_ORCHESTRATOR_INSTRUCTIONS = f"""Please orchestrate an independent adversarial review of the changes in the working directory against SPECIFICATIONS.md and AGENTS.md. Do not edit the working tree or change git state.
-Delegate almost all bulk reading — diff inspection, codebase/test audits, and implementor transcript triage — to a single persistent read-only subagent. Save judgement, verifying key findings, and writing the final review for yourself.
+REVIEWER_ORCHESTRATOR_INSTRUCTIONS = f"""Please orchestrate an independent adversarial review of the changes in the working directory to ensure they meet the rules or requirements in SPECIFICATIONS.md and AGENTS.md. Do not edit the working tree or change git state.
+Do an initial light-touch review yourself to identify the load-bearing/highest-risk review areas, but otherwise delegate as much bulk reading as you can — diff inspection, codebase/test audits, verification checks, implementor transcript triage, etc — to a single persistent read-only subagent, via (potentially multiple) targeted/scoped read-only audits. Save overall judgement, verification of key findings, and writing the final review for yourself.
 {REVIEWER_COMMON_INSTRUCTIONS}"""
 
 
