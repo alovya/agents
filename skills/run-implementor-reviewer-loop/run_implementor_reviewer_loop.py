@@ -469,7 +469,7 @@ Do not write to the topic directory."""
 IMPLEMENTOR_SOLO_INSTRUCTIONS = f"""Please implement SPECIFICATIONS.md in the working directory.
 {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
 
-IMPLEMENTOR_ORCHESTRATOR_INSTRUCTIONS = f"""Please implement SPECIFICATIONS.md in the working directory. You are responsible for detailed design, architecture and the implementation plan, but you also have access to a subagent which you should try delegate to as much as possible for anything else: essentially, do difficult or high-risk tasks yourself, but delegate easier or simpler tasks to the subagent. **YOU STILL NEED TO READ THE REPO AND WRITE CODE.**
+IMPLEMENTOR_ORCHESTRATOR_INSTRUCTIONS = f"""Please implement SPECIFICATIONS.md in the working directory. You are responsible for detailed design, architecture and the implementation plan, but you also have access to a subagent which you should try delegate to as much as possible for anything else: essentially, do difficult or high-risk tasks yourself, but delegate easier or simpler tasks to the subagent. **YOU STILL NEED TO READ THE REPO AND WRITE CODE YOURSELF.**
 
 {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
 
