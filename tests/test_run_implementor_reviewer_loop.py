@@ -376,7 +376,7 @@ def test_subagent_bypass_is_per_invocation_and_never_persisted(tmp_path: Path, f
     implementor, reviewer = [call["argv"][-1] for call in _read_turn_calls(fake_agent)]
     assert "HEAD <unborn>" in reviewer
     assert "Writer: bypass authorised" in implementor
-    assert "You are responsible for detailed design, architecture and the implementation plan" in implementor
+    assert "You are responsible for devising the implementation plan" in implementor
     assert "single persistent subagent session" in implementor
     assert "Avoid spawning multiple or parallel subagents." in implementor
     assert "wave" not in implementor.lower()

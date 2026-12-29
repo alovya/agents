@@ -469,7 +469,7 @@ Do not write to the topic directory."""
 IMPLEMENTOR_SOLO_INSTRUCTIONS = f"""Please implement SPECIFICATIONS.md in the working directory.
 {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
 
-IMPLEMENTOR_ORCHESTRATOR_INSTRUCTIONS = f"""Please implement SPECIFICATIONS.md in the working directory. You are responsible for detailed design, architecture and the implementation plan, but you also have access to a subagent which you should delegate work to as much as possible for anything else: essentially, do difficult or high-risk tasks yourself, but delegate easier or simpler tasks to the subagent. **NOTE THAT YOU MUST STILL READ THE REPO YOURSELF, SO THAT WHEN YOU WRITE PROMPTS FOR THE SUBAGENT, YOU CAN INCLUDE VERY DETAILED AND PRECISE CODE, TESTS, COMMANDS, ETC - YOU MUST INCLUDE THESE IN THE PROMPTS, THEY ARE ABSOLUTELY NECESSARY; AVOID WRITING CODE DIRECTLY IN THE REPO YOURSELF UNLESS THEY ARE SMALL DIFFS.**
+IMPLEMENTOR_ORCHESTRATOR_INSTRUCTIONS = f"""Please implement SPECIFICATIONS.md in the working directory. You are responsible for devising the implementation plan (design, architecture, breaking down into tasks, execution order of tasks, etc), but you also have access to a subagent which you should delegate work to as much as possible for anything else: essentially, do difficult or high-risk work yourself, but delegate easier or simpler work to the subagent.
 
 {IMPLEMENTOR_COMMON_INSTRUCTIONS}"""
 
@@ -494,7 +494,7 @@ Save overall judgement, verification of key findings, and writing the final revi
 {REVIEWER_OUTPUT_INSTRUCTIONS}"""
 
 
-SUBAGENT_HOUSE_RULES = """- Give a very detailed and explicit prompt to the subagent on what it should do and what it should report back; **leave as little decision-making to it as possible and ensure it reports back with all the details you need to know about**: how to reason about the codebase subsection it is working in, invariants (including negative/edge cases), each and every file to interact with, detailed code and/or tests, commands to run, etc.
+SUBAGENT_HOUSE_RULES = """- Give a very detailed and explicit prompt to the subagent on what it should do (e.g. how to reason about the codebase subsection it is working in, invariants (including negative/edge cases), each and every file to interact with, detailed code and/or tests, commands to run, etc) and what it should report back (e.g. current subsystem behaviour and producers/consumers, files touched or inspected, exact symbols/line references, invariants verified, decisions/assumptions made, commands run and exact pass/fail outputs, remaining gaps, substantiated defects, etc); **leave as little decision-making to the subagent as possible and ensure it reports back with all the details you need to know**.
 - Once the subagent is done working, inspect its diff or findings; if it falls short of the quality or rigour you expect, it is your failure, not the subagent's — improve your next prompt to it accordingly.
 - Track the subagent's wall-clock duration and minimise total wall-clock time without weakening {quality_scope} quality. Set per-call seconds-based timeouts for every subagent call - no greater than 600 seconds - and if the subagent expires, stop its process group, preserve logs, and investigate how to adapt the prompt such that it will not time out again.
 - Direct it to use /reread-agents-md ({agents_md_path}).
