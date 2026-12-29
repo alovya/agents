@@ -488,7 +488,7 @@ REVIEWER_SOLO_INSTRUCTIONS = f"""Please conduct an independent adversarial revie
 {REVIEWER_TRANSCRIPT_INSTRUCTIONS}
 {REVIEWER_OUTPUT_INSTRUCTIONS}"""
 
-REVIEWER_ORCHESTRATOR_INSTRUCTIONS = f"""Please carry out an independent, adversarial review of the changes in the working directory to ensure they meet the rules or requirements in SPECIFICATIONS.md and AGENTS.md. You have access to a subagent which you should try to use as much as possible: essentially, do the hardest parts of the review yourself to identify the load-bearing/highest-risk review areas, but delegate easier or simpler tasks to the subagent.
+REVIEWER_ORCHESTRATOR_INSTRUCTIONS = f"""Please carry out an independent, adversarial review of the changes in the working directory to ensure they meet the rules or requirements in SPECIFICATIONS.md and AGENTS.md. You have access to a subagent to which you should delegate as much work as possible: essentially, do the hardest parts of the review yourself to identify the load-bearing/highest-risk review areas, but delegate easier or simpler tasks to the subagent. **Do not read whole source or test files or run test suites yourself — delegate bulk code inspection, log reading, diff auditing, and test execution to the subagent, and only read specific line ranges yourself to verify findings.**
 {REVIEWER_TRANSCRIPT_INSTRUCTIONS}
 Save overall judgement, verification of key findings, and writing the final review for yourself.
 {REVIEWER_OUTPUT_INSTRUCTIONS}"""

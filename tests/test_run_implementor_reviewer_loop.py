@@ -383,6 +383,7 @@ def test_subagent_bypass_is_per_invocation_and_never_persisted(tmp_path: Path, f
     assert "Writer:" not in reviewer
     assert "Permissions: read-only" in reviewer and "bypass authorised" not in reviewer
     assert "Please carry out an independent, adversarial review" in reviewer
+    assert "Do not read whole source or test files or run test suites yourself" in reviewer
     assert "single persistent read-only subagent session" in reviewer
     assert "Avoid spawning multiple or parallel subagents." in reviewer
     assert "all substantiated blocking defects" in reviewer
