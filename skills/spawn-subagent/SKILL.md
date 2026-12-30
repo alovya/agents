@@ -20,14 +20,14 @@ Replace `<mode>` with exactly one cell below on every turn. A dash means omit th
 
 ## Start or resume a session
 
-Run from the requested workspace. Set `model` and `prompt` to the requested values; omit `--model "$model"` if unspecified. For pi and Claude, generate a fresh UUID as `id` once. For Cursor, run `id=$(agent create-chat)` once and keep `--trust` to avoid a workspace prompt with redirected streams. For Codex, save `thread_id` from `thread.started` as `id`.
+Run from the requested workspace. Set `model`, `effort` (if requested), and `prompt` to the requested values; omit `--model "$model"` or `--effort "$effort"` if unspecified. For pi and Claude, generate a fresh UUID as `id` once. For Cursor, run `id=$(agent create-chat)` once and keep `--trust` to avoid a workspace prompt with redirected streams. For Codex, save `thread_id` from `thread.started` as `id`.
 
 Reuse the ID only for compatible roles in the same workspace. Never convert an `agent --mode ask` chat into a writer: Cursor keeps it read-only even when the flag is removed.
 
 | CLI | Start session | Resume session |
 | --- | --- | --- |
 | `pi` | `pi -p --mode json <mode> --model "$model" --session-id "$id" "$prompt"` | Same command |
-| `agent` | `agent -p --trust --output-format stream-json <mode> --model "$model" --workspace "$PWD" --resume "$id" "$prompt"` | Same command |
+| `agent` | `agent -p --trust --output-format stream-json <mode> --model "$model" [--effort "$effort"] --workspace "$PWD" --resume "$id" "$prompt"` | Same command |
 | `codex` | `codex exec --json <mode> --model "$model" "$prompt"` | `codex exec --json <mode> --model "$model" resume "$id" "$prompt"` |
 | `claude` | `claude -p --verbose --output-format stream-json <mode> --model "$model" --session-id "$id" "$prompt"` | `claude -p --verbose --output-format stream-json <mode> --model "$model" --resume "$id" "$prompt"` |
 

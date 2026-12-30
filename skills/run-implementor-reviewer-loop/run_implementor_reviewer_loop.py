@@ -42,6 +42,7 @@ def parse_arguments() -> argparse.Namespace:
         run.add_argument(f"--{role}-cli", choices=["agent", "pi", "claude", "codex"])
         run.add_argument(f"--{role}-model")
         run.add_argument(f"--{role}-bypass-permissions", action="store_true")
+    run.add_argument("--subagent-effort")
     run.add_argument("--max-cycles", type=int, default=13)
     run.add_argument("--resume-blocked", action="store_true")
     return parser.parse_args()
@@ -115,6 +116,8 @@ def configure_roles(topic: dict, args: argparse.Namespace) -> None:
         if not cli or not model or not model.strip():
             raise RunnerError(f"--{role}-cli and --{role}-model must be supplied together")
         topic[role] = {"cli": cli, "model": model}
+        if role == "subagent" and args.subagent_effort:
+            topic[role]["effort"] = args.subagent_effort
         if role != "subagent":
             topic[role]["session_id"] = None
 
@@ -124,8 +127,10 @@ def configure_topic(topic_dir: Path, topic: dict, args: argparse.Namespace) -> N
     if first_run:
         require_text(topic_dir / "SPECIFICATIONS.md")
         configure_roles(topic, args)
-    elif args.working_dir is not None or any(
-        getattr(args, f"{role}_{field}") is not None for role in ROLES for field in ("cli", "model")
+    elif (
+        args.working_dir is not None
+        or args.subagent_effort is not None
+        or any(getattr(args, f"{role}_{field}") is not None for role in ROLES for field in ("cli", "model"))
     ):
         raise RunnerError("Configuration already pinned. Omit working directory, CLI and model options.")
 
@@ -520,9 +525,10 @@ def prepare_delegation(topic_dir: Path, topic: dict, role_name: str, bypass: boo
 
 - Prefix each turn with: "Independent read-only review. No file edits, git changes or delegation."
 {house_rules}"""
+    effort_line = f'\nEffort: {subagent["effort"]}' if subagent.get("effort") else ""
     return f"""Use /spawn-subagent via the shell CLI, never the built-in Task tool or its model allowlist.
 CLI: {subagent["cli"]}
-Model: {subagent["model"]}
+Model: {subagent["model"]}{effort_line}
 Workspace: {topic["working_dir"]}
 Log directory: {log_dir}
 {mode_line}
