@@ -20,9 +20,9 @@ Replace `<mode>` with exactly one cell below on every turn. A dash means omit th
 
 ## Start or resume a session
 
-Run from the requested workspace. Set `model`, `effort` (if requested), and `prompt` to the requested values; omit `--model "$model"` or `--effort "$effort"` if unspecified. For pi and Claude, generate a fresh UUID as `id` once. For Cursor, run `id=$(agent create-chat)` once and keep `--trust` to avoid a workspace prompt with redirected streams. For Codex, save `thread_id` from `thread.started` as `id`.
+Run from the requested workspace. Set `model`, `effort` (if requested), and `prompt` to the requested values; omit `--model "$model"` or `--effort "$effort"` if unspecified. For pi and Claude, generate a fresh UUID as `id` once. For Cursor/Grok, use `agent` on `$PATH` directly (do not search for another binary), run `id=$(agent create-chat)` once, and keep `--trust` to avoid a workspace prompt with redirected streams. For Codex, save `thread_id` from `thread.started` as `id`.
 
-Reuse the ID only for compatible roles in the same workspace. Never convert an `agent --mode ask` chat into a writer: Cursor keeps it read-only even when the flag is removed.
+Reuse the ID only for compatible roles in the same workspace. Never convert an `agent --mode ask` chat into a writer: Cursor/Grok keeps it read-only even when the flag is removed.
 
 | CLI | Start session | Resume session |
 | --- | --- | --- |
